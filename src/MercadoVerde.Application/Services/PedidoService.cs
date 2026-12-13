@@ -19,15 +19,10 @@ public class PedidoService
     /// </summary>
     private const decimal LimiteDescuentoPorPedido = 15.00m;
 
-    /// <summary>
-    /// Resultado del cálculo del cupón: lo que daba el porcentaje y lo que finalmente se
-    /// aplica tras el tope. Es un valor puro (sin efectos), para poder probar la regla sin
-    /// pasar por el registro del evento.
-    /// </summary>
-    private readonly record struct DescuentoCupon(decimal Calculado, decimal Aplicado)
-    {
-        public bool Limitado => Aplicado < Calculado;
-    }
+    private record Preparacion(
+        Dictionary<int, Producto> Productos,
+        Dictionary<int, int> Cantidades,
+        CotizacionPedidoDto Cotizacion);
 
     /// <summary>Cómo se concilia la respuesta de la pasarela con el pedido.</summary>
     private enum Conciliacion
@@ -54,99 +49,96 @@ public class PedidoService
         _logger = logger ?? NullLogger<PedidoService>.Instance;
     }
 
+    public CotizacionPedidoDto Cotizar(CrearPedidoDto dto) =>
+        Preparar(dto, paraReserva: false).Cotizacion;
+
+    private Preparacion Preparar(CrearPedidoDto dto, bool paraReserva)
+    {
+        var cantidades = ValidarLineas(dto.Lineas);
+        if (!_db.Clientes.Any(c => c.Id == dto.ClienteId))
+            throw new InvalidOperationException("Cliente no encontrado.");
+
+        // Solo la confirmación necesita entidades rastreadas para reservar stock.
+        var ids = cantidades.Keys.ToArray();
+        var productos = (paraReserva ? _db.Productos.AsTracking() : _db.Productos.AsNoTracking())
+            .Where(p => ids.Contains(p.Id)).ToDictionary(p => p.Id);
+        foreach (var id in ids)
+        {
+            if (!productos.TryGetValue(id, out var producto))
+                throw new InvalidOperationException($"Producto {id} no existe.");
+            if (producto.Precio < 0m)
+                throw new InvalidOperationException($"Precio inválido para el producto {id}.");
+        }
+
+        var importes = dto.Lineas.Select(l => productos[l.ProductoId].Precio * l.Cantidad).ToArray();
+        var subtotal = importes.Sum();
+        var codigo = dto.CodigoCupon?.Trim();
+        var cupon = string.IsNullOrEmpty(codigo) ? null :
+            _db.Cupones.AsNoTracking().FirstOrDefault(c => c.Codigo == codigo);
+        var estado = ObtenerEstadoCupon(codigo, cupon, DateTime.UtcNow);
+        var calculado = estado == EstadoCupon.Aplicado
+            ? CalcularDescuento(cupon!.PorcentajeDescuento, subtotal) : 0m;
+        var descuento = Math.Min(calculado, LimiteDescuentoPorPedido);
+        var baseImponible = subtotal - descuento;
+        var impuesto = RedondearMoneda(baseImponible * TasaImpuesto);
+        var cotizacion = new CotizacionPedidoDto(importes, subtotal, descuento, impuesto,
+            baseImponible + impuesto, estado, calculado);
+        return new Preparacion(productos, cantidades, cotizacion);
+    }
+
     public Pedido CrearPedido(CrearPedidoDto dto)
     {
-        var cantidadesPorProducto = ValidarLineas(dto.Lineas);
-        var cliente = _db.Clientes.FirstOrDefault(c => c.Id == dto.ClienteId);
-        if (cliente == null)
-            throw new InvalidOperationException("Cliente no encontrado.");
+        var (productosPorId, cantidadesPorProducto, cotizacion) = Preparar(dto, paraReserva: true);
+        if (dto.TotalCotizado.HasValue && dto.TotalCotizado != cotizacion.Total)
+            throw new InvalidOperationException("El total cambió. Revisa la nueva cotización antes de confirmar.");
 
         var pedido = new Pedido
         {
-            ClienteId = cliente.Id,
+            ClienteId = dto.ClienteId,
             FechaUtc = DateTime.UtcNow,
             CodigoCupon = dto.CodigoCupon,
-            Estado = EstadoPedido.Pendiente
+            Estado = EstadoPedido.Pendiente,
+            Subtotal = cotizacion.Subtotal,
+            Descuento = cotizacion.Descuento,
+            Impuesto = cotizacion.Impuesto,
+            Total = cotizacion.Total,
+            Lineas = dto.Lineas.Select(l => new LineaPedido
+            {
+                ProductoId = l.ProductoId,
+                Cantidad = l.Cantidad,
+                PrecioUnitario = productosPorId[l.ProductoId].Precio
+            }).ToList()
         };
 
-        // 1) Construir líneas y subtotal. Los productos se leen una sola vez y quedan
-        //    rastreados por este mismo contexto: la reserva de inventario y el pedido se
-        //    guardan juntos en el mismo SaveChanges.
-        var productosPorId = new Dictionary<int, Producto>();
-        foreach (var id in cantidadesPorProducto.Keys)
-        {
-            productosPorId[id] = _db.Productos.FirstOrDefault(p => p.Id == id)
-                ?? throw new InvalidOperationException($"Producto {id} no existe.");
-        }
-
-        decimal subtotal = 0m;
-        foreach (var l in dto.Lineas)
-        {
-            var producto = productosPorId[l.ProductoId];
-            var linea = new LineaPedido
-            {
-                ProductoId = producto.Id,
-                Cantidad = l.Cantidad,
-                PrecioUnitario = producto.Precio
-            };
-            pedido.Lineas.Add(linea);
-            subtotal += producto.Precio * l.Cantidad;
-        }
-
-        // 2) Aplicar cupón (si viene). Un código inexistente, inactivo o vencido deja el
-        //    pedido sin descuento; la vigencia se compara siempre contra UTC. El tope de
-        //    $15.00 se calcula sobre el pedido completo, nunca por línea o producto.
-        var descuento = new DescuentoCupon(0m, 0m);
-        if (!string.IsNullOrWhiteSpace(dto.CodigoCupon))
-        {
-            var codigo = dto.CodigoCupon.Trim();
-            var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == codigo);
-            descuento = CalcularDescuento(cupon, subtotal, DateTime.UtcNow);
-        }
-
-        // 3) Base imponible = subtotal - descuento aplicado (ya topado). El IVA grava lo
-        //    que el cliente paga por la mercadería, no el precio de lista: se calcula sobre
-        //    la base. Cada importe se redondea una sola vez al centavo para que subtotal -
-        //    descuento + impuesto = total exacto, y ese total es el mismo que se persiste,
-        //    el que suma el comprobante y el que se envía a la pasarela.
-        decimal baseImponible = subtotal - descuento.Aplicado;
-        decimal impuesto = RedondearMoneda(baseImponible * TasaImpuesto);
-        decimal total = baseImponible + impuesto;
-
-        pedido.Subtotal = subtotal;
-        pedido.Descuento = descuento.Aplicado;
-        pedido.Impuesto = impuesto;
-        pedido.Total = total;
-
-        // 4) Reservar las existencias y registrar el pedido como Pendiente en un único
+        // 1) Reservar las existencias y registrar el pedido como Pendiente en un único
         //    SaveChanges: pedido e inventario se confirman (o se revierten) en la misma
         //    transacción, y no se retiene ninguna transacción mientras se espera a la
         //    pasarela. Si otro cliente se llevó las unidades, aquí se corta sin cobrar.
         Reservar(pedido, productosPorId, cantidadesPorProducto);
 
-        // 4b) Constancia de soporte: solo tiene sentido con el pedido ya identificado, por
+        // 1b) Constancia de soporte: solo tiene sentido con el pedido ya identificado, por
         //     eso se emite después de reservar y antes de cobrar. Una sola entrada, con
         //     importes y sin ningún dato del cliente.
-        if (descuento.Limitado && pedido.Id > 0)
+        if (cotizacion.DescuentoLimitado && pedido.Id > 0)
         {
             _logger.LogWarning(
                 "Descuento limitado en el pedido {PedidoId}: calculado {DescuentoCalculado:F2}, aplicado {DescuentoAplicado:F2}, limite {LimiteDescuento:F2}.",
-                pedido.Id, descuento.Calculado, descuento.Aplicado, LimiteDescuentoPorPedido);
+                pedido.Id, cotizacion.DescuentoCalculado, cotizacion.Descuento, LimiteDescuentoPorPedido);
         }
 
-        // 5) Cobrar. No hay reintento: un error de comunicación deja el resultado
+        // 2) Cobrar. No hay reintento: un error de comunicación deja el resultado
         //    indeterminado y reintentar a ciegas podría cobrar dos veces.
         var conciliacion = CobrarYConciliar(pedido);
 
-        // 6) Conciliar el estado del pedido con la reserva: el cobro confirmado consume
+        // 3) Conciliar el estado del pedido con la reserva: el cobro confirmado consume
         //    la reserva, el rechazo la libera y lo indeterminado la mantiene.
         AplicarConciliacion(pedido, conciliacion, productosPorId);
 
-        // 7) Persistir estado y movimiento de inventario en un solo SaveChanges, antes de
+        // 4) Persistir estado y movimiento de inventario en un solo SaveChanges, antes de
         //    cualquier paso que pueda fallar por sí solo (por ejemplo el comprobante).
         PersistirResultado(pedido);
 
-        // 8) Generar el comprobante de confirmación que se envía por correo al cliente.
+        // 5) Generar el comprobante de confirmación que se envía por correo al cliente.
         GenerarLineaComprobante(pedido);
 
         return pedido;
@@ -339,20 +331,21 @@ public class PedidoService
         }
     }
 
-    // Un cupón solo descuenta si existe, está activo y no alcanzó su fecha de expiración
-    // (que está almacenada en UTC). Cualquier otro caso deja el descuento en cero.
-    private static DescuentoCupon CalcularDescuento(Cupon? cupon, decimal subtotal, DateTime fechaUtc)
+    private static EstadoCupon ObtenerEstadoCupon(string? codigo, Cupon? cupon, DateTime fechaUtc)
     {
-        if (cupon is null || !cupon.Activo || cupon.FechaExpiracionUtc <= fechaUtc)
-            return new DescuentoCupon(0m, 0m);
+        if (string.IsNullOrEmpty(codigo)) return EstadoCupon.SinCupon;
+        if (cupon is null) return EstadoCupon.Inexistente;
+        if (!cupon.Activo) return EstadoCupon.Inactivo;
+        return cupon.FechaExpiracionUtc <= fechaUtc ? EstadoCupon.Vencido : EstadoCupon.Aplicado;
+    }
 
-        // El descuento porcentual se redondea al centavo con la convención del proyecto y
-        // solo después se compara con el tope: así el límite se evalúa sobre el importe
-        // real que se cobraría (15.004 se aplica como 15.00 y no dispara la constancia).
-        var calculado = RedondearMoneda(subtotal * (cupon.PorcentajeDescuento / 100m));
-        var aplicado = Math.Min(calculado, LimiteDescuentoPorPedido);
+    private static decimal CalcularDescuento(decimal porcentaje, decimal subtotal)
+    {
+        if (porcentaje is < 0m or > 100m)
+            throw new InvalidOperationException("El cupón tiene un descuento inválido.");
 
-        return new DescuentoCupon(calculado, aplicado);
+        // El tope se evalúa después de redondear al centavo.
+        return RedondearMoneda(subtotal * (porcentaje / 100m));
     }
 
     // Convención monetaria del proyecto: decimal de 2 posiciones, redondeo AwayFromZero

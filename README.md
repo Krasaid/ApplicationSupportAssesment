@@ -65,10 +65,12 @@ Para detener: `Ctrl+C` (o `docker compose down`). Para **reiniciar los datos** d
 | Método | Ruta | Descripción |
 |---|---|---|
 | GET  | `/api/productos/buscar?termino=mouse` | Busca productos por nombre |
+| POST | `/api/pedidos/cotizar` | Calcula importes y estado del cupón sin crear pedidos, reservar stock ni cobrar |
 | POST | `/api/pedidos` | Crea un pedido (cobra y descuenta stock) |
 | GET  | `/api/reportes/ventas?desde=...&hasta=...` | Reporte de ventas por rango |
 
-Cuerpo de ejemplo para `POST /api/pedidos`:
+Ambas operaciones reciben el mismo cuerpo de pedido. Al confirmar, el panel añade `TotalCotizado` con el `Total` de la cotización. Si el importe cambió, la API devuelve 400 antes de reservar o cobrar.
+
 ```json
 { "clienteId": 1, "codigoCupon": "BIENVENIDA10", "lineas": [ { "productoId": 2, "cantidad": 1 } ] }
 ```

@@ -1,11 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Loader2, Plus, Trash2 } from "lucide-react";
 
 import { crearPedido, esErrorApi } from "@/lib/api";
-import { calcularTotalEstimado, formatearMoneda } from "@/lib/money";
-import { codigoEstado, NOMBRE_ESTADO, type Pedido } from "@/lib/types";
+import { formatearMoneda } from "@/lib/money";
+import {
+  codigoEstado,
+  NOMBRE_ESTADO,
+  type CotizacionPedido,
+  type CrearPedidoDto,
+  type Pedido,
+} from "@/lib/types";
+import { useCotizacion } from "@/components/use-cotizacion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,7 +29,6 @@ import {
 interface LineaForm {
   productoId: number;
   cantidadTexto: string;
-  precioUnitario: number;
 }
 
 const CANTIDAD_MAXIMA = 2147483647; // int del DTO, también al sumar un producto repetido.
@@ -52,36 +58,28 @@ function validarLineas(lineas: LineaForm[]) {
   });
 }
 
-// Precios de referencia del catálogo sembrado (ver SeedData).
-const CATALOGO: Record<number, { nombre: string; precio: number }> = {
-  1: { nombre: "Audífonos Bluetooth", precio: 25.0 },
-  2: { nombre: "Teclado Mecánico", precio: 49.9 },
-  3: { nombre: "Mouse Inalámbrico", precio: 15.5 },
-  4: { nombre: 'Monitor 24"', precio: 180.0 },
+const CATALOGO: Record<number, string> = {
+  1: "Audífonos Bluetooth",
+  2: "Teclado Mecánico",
+  3: "Mouse Inalámbrico",
+  4: 'Monitor 24"',
 };
 
 export function CrearPedidoForm() {
   const [clienteId, setClienteId] = useState("1");
   const [codigoCupon, setCodigoCupon] = useState("");
-  const [porcentajeCupon, setPorcentajeCupon] = useState("0");
   const [lineas, setLineas] = useState<LineaForm[]>([
-    { productoId: 2, cantidadTexto: "1", precioUnitario: 49.9 },
+    { productoId: 2, cantidadTexto: "1" },
   ]);
   const [pedido, setPedido] = useState<Pedido | null>(null);
-  const [hidratado, setHidratado] = useState(false);
   const [enviando, setEnviando] = useState(false);
   const [errorEnvio, setErrorEnvio] = useState<string | null>(null);
   // Bloqueo síncrono: dos clics en el mismo tick comparten este ref aunque
   // React todavía no haya aplicado el estado `enviando`.
   const envioEnCurso = useRef(false);
 
-  // El HTML inicial debe impedir el envío nativo por clic o Enter.
-  useEffect(() => {
-    setHidratado(true);
-  }, []);
-
   function agregarLinea() {
-    setLineas([...lineas, { productoId: 1, cantidadTexto: "1", precioUnitario: 25.0 }]);
+    setLineas([...lineas, { productoId: 1, cantidadTexto: "1" }]);
   }
 
   function eliminarLinea(index: number) {
@@ -96,24 +94,32 @@ export function CrearPedidoForm() {
     cantidadTexto: string
   ) {
     const copia = [...lineas];
-    copia[index] = {
-      productoId,
-      cantidadTexto,
-      precioUnitario: CATALOGO[productoId]?.precio ?? 0,
-    };
+    copia[index] = { productoId, cantidadTexto };
     setLineas(copia);
   }
 
-  const lineasValidadas = validarLineas(lineas);
-  const pedidoValido =
-    lineasValidadas.length > 0 && lineasValidadas.every((l) => !l.error);
-  const totalEstimado = pedidoValido
-    ? calcularTotalEstimado(lineasValidadas, Number(porcentajeCupon))
-    : null;
+  const lineasValidadas = useMemo(() => validarLineas(lineas), [lineas]);
+  const clienteValido =
+    /^\d+$/.test(clienteId) && Number(clienteId) > 0 && Number(clienteId) <= 2147483647;
+  const solicitud = useMemo<CrearPedidoDto | null>(() => {
+    if (!clienteValido || !lineasValidadas.length || lineasValidadas.some((l) => l.error)) {
+      return null;
+    }
+    return {
+      ClienteId: Number(clienteId),
+      CodigoCupon: codigoCupon.trim() || null,
+      Lineas: lineasValidadas.map((l) => ({
+        ProductoId: l.productoId,
+        Cantidad: l.cantidad,
+      })),
+    };
+  }, [clienteId, clienteValido, codigoCupon, lineasValidadas]);
+  const { cotizacion, error: errorCotizacion, actualizar } = useCotizacion(solicitud);
+  const cotizando = !!solicitud && !cotizacion && !errorCotizacion;
 
   async function manejarEnvio(evento: FormEvent<HTMLFormElement>) {
     evento.preventDefault();
-    if (!hidratado || envioEnCurso.current || !pedidoValido) {
+    if (envioEnCurso.current || !solicitud || !cotizacion) {
       return;
     }
 
@@ -124,16 +130,10 @@ export function CrearPedidoForm() {
     setPedido(null);
 
     try {
-      const creado = await crearPedido({
-        ClienteId: Number(clienteId),
-        CodigoCupon: codigoCupon || null,
-        Lineas: lineasValidadas.map((l) => ({
-          ProductoId: l.productoId,
-          Cantidad: l.cantidad,
-        })),
-      });
+      const creado = await crearPedido(solicitud, cotizacion.Total);
       setPedido(creado);
     } catch (error) {
+      if (esErrorApi(error) && error.tipo === "validacion") actualizar();
       // Nunca se reintenta el cobro por cuenta propia: si la respuesta se
       // perdió, el pedido pudo haberse registrado igual en la tienda.
       setErrorEnvio(
@@ -160,7 +160,7 @@ export function CrearPedidoForm() {
         <CardContent className="space-y-6">
           <form
             onSubmit={manejarEnvio}
-            aria-busy={enviando}
+            aria-busy={enviando || cotizando}
             className="space-y-6"
           >
             <div className="grid gap-4 sm:grid-cols-2">
@@ -168,6 +168,8 @@ export function CrearPedidoForm() {
                 <Label htmlFor="clienteId">Cliente (ID)</Label>
                 <Input
                   id="clienteId"
+                  aria-invalid={!clienteValido}
+                  disabled={enviando}
                   value={clienteId}
                   onChange={(e) => setClienteId(e.target.value)}
                 />
@@ -176,6 +178,7 @@ export function CrearPedidoForm() {
                 <Label htmlFor="cupon">Código de cupón (opcional)</Label>
                 <Input
                   id="cupon"
+                  disabled={enviando}
                   placeholder="Ej. BIENVENIDA10"
                   value={codigoCupon}
                   onChange={(e) => setCodigoCupon(e.target.value)}
@@ -192,6 +195,7 @@ export function CrearPedidoForm() {
                   type="button"
                   variant="outline"
                   size="sm"
+                  disabled={enviando}
                   onClick={agregarLinea}
                 >
                   <Plus className="mr-1 h-4 w-4" /> Agregar línea
@@ -209,6 +213,7 @@ export function CrearPedidoForm() {
                     </Label>
                     <select
                       id={`producto-${index}`}
+                      disabled={enviando}
                       className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                       value={linea.productoId}
                       onChange={(e) =>
@@ -219,9 +224,9 @@ export function CrearPedidoForm() {
                         )
                       }
                     >
-                      {Object.entries(CATALOGO).map(([id, info]) => (
+                      {Object.entries(CATALOGO).map(([id, nombre]) => (
                         <option key={id} value={id}>
-                          {info.nombre}
+                          {nombre}
                         </option>
                       ))}
                     </select>
@@ -235,6 +240,7 @@ export function CrearPedidoForm() {
                     </Label>
                     <Input
                       id={`cantidad-${index}`}
+                      disabled={enviando}
                       type="number"
                       min={1}
                       max={CANTIDAD_MAXIMA}
@@ -254,17 +260,15 @@ export function CrearPedidoForm() {
                       }
                     />
                   </div>
-                  <div className="min-w-0 flex-1 pb-2 text-right text-sm tabular-nums sm:w-28 sm:flex-none">
-                    {formatearMoneda(
-                      linea.error ? null : linea.precioUnitario * linea.cantidad
-                    )}
+                  <div className="min-w-0 flex-1 break-all pb-2 text-right text-sm tabular-nums sm:w-28 sm:flex-none">
+                    {formatearMoneda(cotizacion?.ImportesLineas[index])}
                   </div>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
                     aria-label="Eliminar línea"
-                    disabled={lineas.length === 1}
+                    disabled={enviando || lineas.length === 1}
                     title={
                       lineas.length === 1
                         ? "El pedido requiere al menos una línea"
@@ -289,24 +293,10 @@ export function CrearPedidoForm() {
 
             <Separator />
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="porcentaje">
-                  % de descuento del cupón (para estimar)
-                </Label>
-                <Input
-                  id="porcentaje"
-                  type="number"
-                  value={porcentajeCupon}
-                  onChange={(e) => setPorcentajeCupon(e.target.value)}
-                />
-              </div>
-            </div>
-
             <div className="space-y-3">
               <Button
                 type="submit"
-                disabled={!hidratado || enviando || !pedidoValido}
+                disabled={enviando || !cotizacion}
                 aria-busy={enviando}
                 className="bg-emerald-700 text-white hover:bg-emerald-800 focus-visible:ring-emerald-700"
               >
@@ -345,17 +335,37 @@ export function CrearPedidoForm() {
       </Card>
 
       <div className="space-y-6">
-        <Card>
+        <Card aria-live="polite" aria-busy={cotizando}>
           <CardHeader>
-            <CardTitle className="text-lg">Estimado del panel</CardTitle>
-            <CardDescription>
-              Cálculo local para confirmar el monto con el cliente.
-            </CardDescription>
+            <CardTitle className="text-lg">Resumen del pedido</CardTitle>
+            {!solicitud ? (
+              <CardDescription>
+                {clienteValido ? "Revisa las cantidades para cotizar." : "Ingresa un ID de cliente válido."}
+              </CardDescription>
+            ) : cotizando ? (
+              <CardDescription className="flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Actualizando cotización…
+              </CardDescription>
+            ) : errorCotizacion ? (
+              <div className="space-y-2 text-sm">
+                <p role="alert">{errorCotizacion}</p>
+                <Button type="button" variant="outline" size="sm" onClick={actualizar}>
+                  Reintentar cotización
+                </Button>
+              </div>
+            ) : cotizacion ? (
+              <AvisoCupon cotizacion={cotizacion} />
+            ) : null}
           </CardHeader>
-          <CardContent>
-            <div className="flex items-center justify-between text-lg font-semibold">
-              <span>Total estimado</span>
-              <span>{formatearMoneda(totalEstimado)}</span>
+          <CardContent className="space-y-2 text-sm tabular-nums">
+            <Row label="Subtotal" value={formatearMoneda(cotizacion?.Subtotal)} />
+            <Row label="Descuento" value={formatearMoneda(cotizacion?.Descuento)} />
+            <Row label="IVA" value={formatearMoneda(cotizacion?.Impuesto)} />
+            <Separator />
+            <div className="flex flex-wrap justify-between gap-x-2 text-lg font-semibold">
+              <span>Total a pagar</span>
+              <span>{formatearMoneda(cotizacion?.Total)}</span>
             </div>
           </CardContent>
         </Card>
@@ -363,6 +373,31 @@ export function CrearPedidoForm() {
         {pedido ? <ResultadoPedido pedido={pedido} /> : null}
       </div>
     </div>
+  );
+}
+
+function AvisoCupon({ cotizacion }: { cotizacion: CotizacionPedido }) {
+  const estado = cotizacion.EstadoCupon;
+  if (estado === "SinCupon") return <CardDescription>Sin cupón</CardDescription>;
+  if (estado === "Aplicado") {
+    return (
+      <div className="text-sm font-medium text-emerald-700">
+        Cupón aplicado
+        {cotizacion.DescuentoLimitado && (
+          <p>Descuento limitado a {formatearMoneda(cotizacion.Descuento)}</p>
+        )}
+      </div>
+    );
+  }
+  const mensaje = {
+    Inexistente: "Cupón inexistente",
+    Vencido: "Cupón vencido",
+    Inactivo: "Cupón inactivo",
+  };
+  return (
+    <p className="text-sm text-amber-900">
+      <strong>{mensaje[estado]}.</strong> Se cobrará sin descuento.
+    </p>
   );
 }
 
@@ -436,7 +471,7 @@ function Row({
 }) {
   return (
     <div
-      className={`flex items-center justify-between ${
+      className={`flex flex-wrap items-center justify-between gap-x-2 ${
         bold ? "font-semibold" : ""
       }`}
     >

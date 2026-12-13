@@ -1,4 +1,12 @@
-import type { CrearPedidoDto, FilaReporte, Pedido, Producto } from "./types";
+import { esImporte } from "./money";
+import {
+  ESTADOS_CUPON,
+  type CotizacionPedido,
+  type CrearPedidoDto,
+  type FilaReporte,
+  type Pedido,
+  type Producto,
+} from "./types";
 
 // URL base de la API MercadoVerde.
 // Configurable por entorno (NEXT_PUBLIC_API_BASE en .env.local); por defecto
@@ -144,7 +152,7 @@ function validarPedido(cuerpo: unknown): Pedido {
     !pedido ||
     typeof pedido !== "object" ||
     !esNumero(pedido.Id) ||
-    !esNumero(pedido.Total) ||
+    !esImporte(pedido.Total) ||
     !(esNumero(pedido.Estado) || typeof pedido.Estado === "string")
   ) {
     throw new ErrorApi(
@@ -175,7 +183,58 @@ export async function buscarProductos(termino: string): Promise<Producto[]> {
   );
 }
 
-export async function crearPedido(dto: CrearPedidoDto): Promise<Pedido> {
+function validarCotizacion(cuerpo: unknown, dto: CrearPedidoDto): CotizacionPedido {
+  const c = cuerpo as Partial<CotizacionPedido> | null;
+  const error = new ErrorApi(
+    "inesperado",
+    "La API devolvió una cotización incompleta o inconsistente."
+  );
+  if (
+    !c ||
+    !c.EstadoCupon ||
+    !ESTADOS_CUPON.includes(c.EstadoCupon) ||
+    (c.EstadoCupon === "SinCupon") !== !dto.CodigoCupon ||
+    typeof c.DescuentoLimitado !== "boolean" ||
+    !Array.isArray(c.ImportesLineas) ||
+    c.ImportesLineas.length !== dto.Lineas.length ||
+    !c.ImportesLineas.every(esImporte) ||
+    !esImporte(c.Subtotal) ||
+    !esImporte(c.Descuento) ||
+    !esImporte(c.Impuesto) ||
+    !esImporte(c.Total)
+  ) {
+    throw error;
+  }
+
+  // Verificar las sumas sin duplicar porcentajes, topes ni reglas de IVA.
+  const centavos = (monto: number) => Math.round(monto * 100);
+  if (
+    c.Descuento > c.Subtotal ||
+    (c.EstadoCupon !== "Aplicado" && (c.Descuento !== 0 || c.DescuentoLimitado)) ||
+    c.ImportesLineas.reduce((s, m) => s + centavos(m), 0) !== centavos(c.Subtotal) ||
+    centavos(c.Subtotal) - centavos(c.Descuento) + centavos(c.Impuesto) !== centavos(c.Total)
+  ) {
+    throw error;
+  }
+
+  return c as CotizacionPedido;
+}
+
+export function cotizarPedido(dto: CrearPedidoDto, signal: AbortSignal) {
+  return solicitar(
+    `${API_BASE}/api/pedidos/cotizar`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dto),
+      cache: "no-store",
+      signal,
+    },
+    (cuerpo) => validarCotizacion(cuerpo, dto)
+  );
+}
+
+export async function crearPedido(dto: CrearPedidoDto, totalCotizado: number): Promise<Pedido> {
   // Un fallo del cobro se propaga como error: el formulario no debe mostrar un
   // pedido inexistente ni volver a enviar la solicitud por su cuenta.
   return solicitar(
@@ -183,7 +242,7 @@ export async function crearPedido(dto: CrearPedidoDto): Promise<Pedido> {
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(dto),
+      body: JSON.stringify({ ...dto, TotalCotizado: totalCotizado }),
       cache: "no-store",
     },
     validarPedido,

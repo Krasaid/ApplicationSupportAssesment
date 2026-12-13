@@ -1,8 +1,9 @@
 # HALLAZGOS — Rene Fernando Martinez
 
-**MercadoVerde · Resumen.** Se priorizaron 12 incidentes. Se corrigieron los seis del backend (TICK-201 a TICK-206) y se limitó el descuento a **$15 por pedido**. Del panel se corrigieron el envío duplicado de pedidos (TICK-303) y el manejo de errores HTTP y estados de pago (TICK-305). Siguen pendientes TICK-301, TICK-302, TICK-304 y TICK-306, y la conciliación automática de pagos inciertos.
+**MercadoVerde · Resumen.** Se intervinieron **6 tickets de backend** (TICK-201 a TICK-206) y **4 de frontend** (TICK-302, TICK-303, TICK-305 y TICK-309). **Parte 4 completada** con un tope de $15 por pedido y registro de su aplicación.
 
-Con la validación de pedidos de TICK-309 se superaron **59 pruebas unitarias y 10 de integración**. Con 5 000 pedidos, el reporte pasó de 10 001 consultas a una. La medición local también refleja que ahora solo se incluyen ventas pagadas.
+- **80 pruebas satisfactorias** (59 unitarias y 21 de integración), sin fallos ni omisiones.
+- **5 tickets pendientes identificados** en el panel. TICK-301 (seguridad del buscador), TICK-304 (rendimiento del reporte), TICK-306 (último día del rango), TICK-307 (orden de resultados) y TICK-308 (aviso de pocas existencias).
 
 ## Parte 0 — Cómo funcionaba el sistema
 
@@ -150,7 +151,7 @@ Dos compradores podían leer la misma existencia y venderla dos veces. La correc
 
 `PedidoService` corrige las dos causas del error 500 y la vigencia de los cupones.
 
-- **Cupón.** `CrearPedido` quita espacios y `CalcularDescuento` devuelve cero si el código está vacío, no existe, está inactivo o venció. El pedido continúa sin aviso al cliente, una decisión pendiente de negocio.
+- **Cupón.** `PedidoService` quita los espacios de los extremos y deja el descuento en cero si el código está vacío, no existe, está inactivo o venció. El pedido puede continuar sin descuento. Desde TICK-302, el panel avisa antes de confirmar.
 - **Vigencia.** Se compara con `DateTime.UtcNow`. La hora local podía extender la promoción hasta seis horas en El Salvador. El cupón vence en el instante exacto de expiración, antes incluido.
 - **Comprobante.** Después de guardar el resultado, `GenerarLineaComprobante` verifica cliente y correo. Si faltan, registra una advertencia con ambos identificadores y genera el texto sin dirección de envío.
 
@@ -169,7 +170,7 @@ Antes, el IVA gravaba el precio de lista y cada consumidor podía redondear de f
 
 - **Pruebas.** Sin cupón, $33.33 da $37.66. Con cupón vencido, $20.00 da $22.60. El IVA de $12.50 pasa de 1.625 a 1.63. Con $12.34 al 10 %, el descuento queda en $1.23, el IVA en $1.44 y el total en $12.55. Se verificó también la igualdad entre total guardado e importe enviado.
 - **PostgreSQL.** La pasarela recibió $50.75 en el caso de aceptación y simuló una demora. Aprobó $28.25 sobre $25 sin cupón y $35.03 sobre $31 con `EXPIRADO`.
-- **Impacto.** Cambian las comparaciones históricas basadas en el subtotal completo y la precisión de los importes. El descuento puede variar un centavo por redondeo. Para evitar nuevos desfases, conviene registrar subtotal, descuento y base, y eliminar el cálculo duplicado en el panel (TICK-302).
+- **Impacto.** Cambian las comparaciones históricas basadas en el subtotal completo y la precisión de los importes. El descuento puede variar un centavo por redondeo. TICK-302 eliminó el cálculo duplicado en el panel.
 
 ### TICK-204 — Reporte de ventas · `13d2317`
 
@@ -197,6 +198,25 @@ El 30 % de los pedidos de prueba estaba pendiente, rechazado o cancelado. Exclui
 
 ### Frontend
 
+#### TICK-302 — Cotización del pedido
+
+**Antes.** Tras reconstruir el frontend Docker de `e0eb529`, un Teclado Mecánico de $49.90, cantidad 1, sin código y con porcentaje manual `012321321321` mostró **-$6,148,339,282.79** como estimado. El [formulario](frontend/components/crear-pedido-form.tsx) usaba precios fijos, aceptaba el porcentaje sin validar el cupón y calculaba el IVA antes del descuento. La evidencia corresponde al estimado en pantalla.
+
+**Después.** Se eliminó el porcentaje manual. Chromium mostró estos importes con las imágenes de API y panel reconstruidas y PostgreSQL 16 aislado.
+
+| Producto × 1 | Código | Estado | Subtotal | Descuento | IVA | Total a pagar |
+|---|---|---|---:|---:|---:|---:|
+| Teclado Mecánico | Vacío | Sin cupón | $49.90 | $0.00 | $6.49 | **$56.39** |
+| Teclado Mecánico | `012321321321` | Inexistente | $49.90 | $0.00 | $6.49 | $56.39 |
+| Teclado Mecánico | `EXPIRADO` | Vencido | $49.90 | $0.00 | $6.49 | $56.39 |
+| Teclado Mecánico | `BIENVENIDA10` | Aplicado | $49.90 | $4.99 | $5.84 | $50.75 |
+| Monitor 24" | `BIENVENIDA10` | Aplicado con tope de $15 | $180.00 | $15.00 | $21.45 | $186.45 |
+
+- **Cotización sin efectos secundarios.** `POST /api/pedidos/cotizar` comparte el cálculo de [PedidoService](src/MercadoVerde.Application/Services/PedidoService.cs) con la confirmación. Las [pruebas HTTP](tests/MercadoVerde.WebApi.IntegrationTests/CotizacionEndpointTests.cs) verificaron cero escrituras, pedidos, movimientos de inventario y llamadas a la pasarela, incluso al repetir consultas o fallar el cálculo.
+- **Recotización.** Al confirmar, la API compara el total recalculado con `TotalCotizado`. Si cambia, devuelve HTTP 400 antes de reservar o cobrar. El panel solicita otra cotización y exige una nueva confirmación. La disponibilidad se comprueba al reservar.
+- **Panel.** [useCotizacion](frontend/components/use-cotizacion.ts) descarta respuestas obsoletas. Se bloquean el botón y Enter mientras se actualiza el importe o hay errores. Un cupón inexistente, vencido o inactivo permite continuar sin descuento tras mostrar el aviso.
+- **Verificación.** La línea de tres teclados mostró $149.70. En Chromium se simularon un cupón inactivo, respuestas tardías, HTTP 500 e importes inválidos. Dos Enter y un clic generaron una sola confirmación simulada. PostgreSQL terminó con cero pedidos, líneas y actualizaciones de productos. El stock se mantuvo en 5, 3, 10 y 2.
+
 #### TICK-303 — Envíos duplicados al confirmar
 
 - **Causa.** Dos clics podían iniciar dos cobros antes de que React actualizara el estado. Además, antes de la hidratación, el navegador podía enviar el formulario por su cuenta y recargar la página.
@@ -223,14 +243,14 @@ El 30 % de los pedidos de prueba estaba pendiente, rechazado o cancelado. Exclui
 - **PostgreSQL 16 aislado.** La API devolvió 11 respuestas 400 y una 409. La base terminó sin pedidos ni líneas y con las mismas existencias iniciales (5, 3, 10 y 2).
 - **Posibles regresiones.** Los clientes que enviaban pedidos vacíos o cantidades negativas deben corregirlos. La validación local no garantiza disponibilidad al reservar.
 
-## Parte 4 — Tope de $15 por pedido · `c37060c`
+## Parte 4 — Tope de $15 por pedido · `968eaaf`
 
 **Regla.** Cada pedido nuevo admite hasta $15.00 de descuento por cupón, cualquiera que sea el porcentaje o el número de líneas. En un monitor de $180 al 10 %, antes se descontaban $18.00, el IVA era $21.06 y el total $183.06. Ahora se descuentan **$15.00**, el IVA es $21.45 y el total **$186.45**.
 
 ### Cálculo y constancia para soporte
 
-1. En `PedidoService`, `CalcularDescuento` calcula el porcentaje sobre todo el pedido y redondea al centavo. `DescuentoCupon` conserva el valor calculado y el aplicado, que es el menor entre ese valor y `LimiteDescuentoPorPedido`. El cálculo se puede probar sin base de datos ni registros.
-2. `CrearPedido` usa el descuento aplicado para calcular el IVA y el total. Un importe de 15.004 se redondea a 15.00 sin activar el límite. Uno de 15.005 se redondea a 15.01, se limita a 15.00 y genera un aviso.
+1. En `PedidoService`, `CalcularDescuento` calcula el porcentaje sobre todo el pedido y redondea al centavo. Desde TICK-302, `CotizacionPedidoDto` conserva el valor calculado y el aplicado, que es el menor entre ese valor y `LimiteDescuentoPorPedido`.
+2. El cálculo compartido usa el descuento aplicado para calcular el IVA y el total. Un importe de 15.004 se redondea a 15.00 sin activar el límite. Uno de 15.005 se redondea a 15.01, se limita a 15.00 y genera un aviso.
 3. Tras reservar, el pedido ya tiene identificador. Antes del cobro se emite un único `LogWarning` si el descuento se redujo. Incluye `PedidoId`, `DescuentoCalculado`, `DescuentoAplicado` y `LimiteDescuento`, sin datos personales.
 
 > [Warning] Descuento limitado en el pedido 23: calculado 18.00, aplicado 15.00, limite 15.00.
@@ -262,7 +282,7 @@ En PostgreSQL, el pedido 23 quedó `Pagado` con $15.00 de descuento y $186.45 de
 ### Impacto y pendientes del panel
 
 - Los pedidos históricos conservan sus importes. Las promociones que antes superaban $15 generan un total mayor en pedidos nuevos. Marketing y Soporte deben tenerlo en cuenta ante reclamos.
-- El carrito debe explicar el límite cuando se aplique y mostrar la constancia por pedido. Hoy solo figura en los registros. La confirmación ya recibe el total correcto de la API sin cambiar el contrato.
+- Desde TICK-302 el panel muestra el límite aplicado antes de confirmar. La constancia con el identificador del pedido se conserva en los registros.
 - La prueba del aviso verifica el texto exacto. Si se modifica el mensaje para Soporte, también debe actualizarse esa prueba.
 
 ## Resumen de pruebas por etapa
@@ -276,5 +296,6 @@ En PostgreSQL, el pedido 23 quedó `Pagado` con $15.00 de descuento y $186.45 de
 | TICK-204 | 27 unitarias y 1 de integración | 36 unitarias y 1 de integración superadas |
 | Tope de $15 | Fallaron los casos que exigían limitar el descuento y avisar | **48 unitarias y 1 de integración superadas** |
 | TICK-309 | 5 fallos unitarios y 5 de integración en las pruebas nuevas | **59 unitarias y 10 de integración superadas** |
+| TICK-302 | El panel aceptaba porcentajes manuales sin cupón | **59 unitarias y 21 de integración superadas** |
 
 La última ejecución de `dotnet build MercadoVerde.sln` terminó sin advertencias ni errores. `dotnet test MercadoVerde.sln` terminó sin fallos ni omisiones.

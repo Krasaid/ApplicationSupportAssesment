@@ -42,13 +42,14 @@ Abre `http://localhost:3000`. Necesita la API corriendo y accesible en la URL de
 | Ruta | Pantalla | Endpoint que consume |
 |---|---|---|
 | `/` | Catálogo / buscador de productos | `GET /api/productos/buscar` |
-| `/pedidos` | Crear pedido (cupón, líneas, cobro) | `POST /api/pedidos` |
+| `/pedidos` | Cotizar y confirmar un pedido | `POST /api/pedidos/cotizar` y `POST /api/pedidos` |
 | `/reportes` | Reporte de ventas por rango | `GET /api/reportes/ventas` |
 
 ## Mapa de archivos clave
 
 - `lib/api.ts` — cliente HTTP hacia la API.
-- `lib/money.ts` — cálculo y formato de montos para el panel.
+- `lib/money.ts` — validación y formato de importes.
+- `components/use-cotizacion.ts` — consulta del desglose y cancelación de solicitudes obsoletas.
 - `components/buscador-productos.tsx` — buscador del catálogo.
 - `components/crear-pedido-form.tsx` — alta de pedidos y cobro.
 - `components/reporte-ventas.tsx` — reporte de ventas.

@@ -28,13 +28,19 @@ public class PedidosController : ControllerBase
     private readonly PedidoService _pedidos;
     public PedidosController(PedidoService pedidos) => _pedidos = pedidos;
 
-    // POST /api/pedidos
+    [HttpPost("cotizar")]
+    public IActionResult Cotizar([FromBody] CrearPedidoDto dto) =>
+        Ejecutar(() => _pedidos.Cotizar(dto));
+
     [HttpPost]
-    public IActionResult Crear([FromBody] CrearPedidoDto dto)
+    public IActionResult Crear([FromBody] CrearPedidoDto dto) =>
+        Ejecutar(() => _pedidos.CrearPedido(dto));
+
+    private IActionResult Ejecutar(Func<object> operacion)
     {
         try
         {
-            return Ok(_pedidos.CrearPedido(dto));
+            return Ok(operacion());
         }
         catch (ConflictoInventarioException ex)
         {

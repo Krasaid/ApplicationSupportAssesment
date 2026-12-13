@@ -20,6 +20,20 @@ export interface CrearPedidoDto {
   Lineas: LineaPedidoDto[];
 }
 
+export const ESTADOS_CUPON = [
+  "SinCupon", "Aplicado", "Inexistente", "Vencido", "Inactivo",
+] as const;
+
+export interface CotizacionPedido {
+  ImportesLineas: number[];
+  Subtotal: number;
+  Descuento: number;
+  Impuesto: number;
+  Total: number;
+  EstadoCupon: (typeof ESTADOS_CUPON)[number];
+  DescuentoLimitado: boolean;
+}
+
 export interface LineaPedido {
   Id: number;
   ProductoId: number;
