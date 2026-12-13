@@ -511,3 +511,168 @@ descuento` (`frontend/lib/money.ts`), así que **seguirá mostrando un total dis
 hasta corregir TICK-302. El límite de descuento de $15 sigue sin implementarse (Parte 4). El log
 no registra subtotal/descuento/base al cobrar: se propone una línea de `LogInformation` con esos
 importes para que un descuadre futuro sea visible sin consultar la base.
+
+### TICK-204 — el reporte de ventas tardaba 54.8 s por consultas N+1
+
+**Síntoma.** `GET /api/reportes/ventas` tarda ~54.8 s en producción y el tiempo crece con el
+número de pedidos del rango. La base no está saturada: el problema es la cantidad de viajes.
+
+**Causa raíz.** `ReporteService.GenerarReporteVentas` materializaba los pedidos del rango y después,
+**dentro de un `foreach`**, hacía dos consultas más por pedido: las líneas
+(`LineasPedido.Where(l => l.PedidoId == pedido.Id)`) y el cliente
+(`Clientes.FirstOrDefault(c => c.Id == pedido.ClienteId)`). Patrón **1 + 2N**: 5 000 pedidos =
+10 001 viajes a la base, cada uno con su latencia de red, su plan y su materialización en memoria.
+Además traía entidades completas de las que solo usaba cuatro campos, y no filtraba por estado,
+así que pedidos rechazados y cancelados entraban al reporte de ventas.
+
+**Evidencia histórica.** Log de producción entregado en el anexo: la petición del reporte aparece
+con 54.812 s de duración para el rango del mes. No se usó como medición local (no hay forma de
+reproducir ese volumen ni esa red aquí); sirve como referencia de magnitud del síntoma.
+
+**Implementación anterior** (`src/MercadoVerde.Application/Services/ReporteService.cs`):
+
+```csharp
+var pedidos = _db.Pedidos
+    .Where(p => p.FechaUtc >= desdeUtc && p.FechaUtc <= hastaUtc)
+    .ToList();                                    // materializa entidades completas
+
+foreach (var pedido in pedidos)
+{
+    var lineas = _db.LineasPedido.Where(l => l.PedidoId == pedido.Id).ToList();   // +1 consulta
+    var cliente = _db.Clientes.FirstOrDefault(c => c.Id == pedido.ClienteId);     // +1 consulta
+    filas.Add(new FilaReporte { PedidoId = pedido.Id, Cliente = cliente?.Nombre ?? "(desconocido)",
+                                CantidadArticulos = lineas.Sum(l => l.Cantidad), Total = pedido.Total });
+}
+```
+
+**Implementación corregida.** Una sola consulta, con el filtro antes de materializar, proyección
+directa al DTO y la suma de cantidades agregada en SQL:
+
+```csharp
+return _db.Pedidos
+    .AsNoTracking()
+    .Where(p => p.FechaUtc >= desdeUtc
+                && p.FechaUtc <= hastaUtc
+                && p.Estado == EstadoPedido.Pagado)
+    .OrderBy(p => p.Id)
+    .Select(p => new FilaReporte
+    {
+        PedidoId = p.Id,
+        Cliente = p.Cliente != null ? p.Cliente.Nombre : "(desconocido)",
+        CantidadArticulos = p.Lineas.Sum(l => (int?)l.Cantidad) ?? 0,
+        Total = p.Total
+    })
+    .ToList();
+```
+
+SQL que genera EF Core 8 sobre PostgreSQL (verificado con `ToQueryString()`):
+
+```sql
+SELECT p."Id" AS "PedidoId", c."Nombre" AS "Cliente", COALESCE((
+    SELECT COALESCE(sum(l."Cantidad"), 0)::int
+    FROM "LineasPedido" AS l
+    WHERE p."Id" = l."PedidoId"), 0) AS "CantidadArticulos", p."Total"
+FROM "Pedidos" AS p
+INNER JOIN "Clientes" AS c ON p."ClienteId" = c."Id"
+WHERE p."FechaUtc" >= @__desde_0 AND p."FechaUtc" <= @__hasta_1 AND p."Estado" = 1
+ORDER BY p."Id"
+```
+
+**Justificación técnica.**
+
+- El subconsulta es correlacionada pero **se evalúa dentro del motor**, en una sola ida y vuelta:
+  cero latencia de red por pedido. `LineasPedido.PedidoId` está indexado (índice de clave foránea
+  que EF Core crea por convención), así que cada subconsulta es una búsqueda por índice.
+- La proyección con `Select` evita materializar `Pedido`, `LineaPedido` y `Cliente` completos y el
+  `ChangeTracker` no guarda nada (`AsNoTracking`): menos memoria y menos CPU por fila.
+- `Sum(l => (int?)l.Cantidad) ?? 0` es deliberado: `SUM` sobre un pedido sin líneas devuelve `NULL`
+  en SQL y la conversión a `int` reventaría. Con `(int?)` y `?? 0` la fila muestra 0, igual que
+  `lineas.Sum(...)` sobre una lista vacía en el código anterior.
+- Los importes no se recalculan: `Total` se lee tal cual está persistido (decisión de TICK-202),
+  así que no hay riesgo de duplicar importes cuando un pedido tiene varias líneas. La suma de
+  cantidades va en subconsulta, no en un `JOIN` con `GROUP BY` que multiplicaría filas.
+- **Estados:** el reporte representa ventas efectivamente cobradas, por lo que solo entra
+  `EstadoPedido.Pagado`. `Pendiente` es un cobro sin confirmar (TICK-205: puede acabar cobrado o
+  rechazado) y `Rechazado`/`Cancelado` no generaron ingreso. Antes entraban los cuatro.
+- `OrderBy(p => p.Id)` hace explícito el orden que el código anterior devolvía por inserción;
+  sin `ORDER BY` el motor no garantiza estabilidad.
+- El rango sigue cerrado por ambos extremos (`>=` y `<=`), idéntico al anterior: TICK-306 aparte.
+
+**Rendimiento real medido** (PostgreSQL 127.0.0.1:5432, base aislada `mv_bench_204` sembrada desde
+cero para cada tamaño; mismo conjunto de datos y condiciones para las dos implementaciones; una
+ejecución de calentamiento descartada por implementación; la base se eliminó al terminar):
+
+| Pedidos | Implementación | Consultas SQL | Mediana (ms) | Media (ms) | Filas devueltas |
+|---|---|---|---|---|---|
+| 100 | anterior (N+1) | 201 | 81.8 | 90.1 | 100 |
+| 100 | corregida (1 consulta) | 1 | 1.4 | 1.6 | 70 |
+| 1 000 | anterior (N+1) | 2 001 | 358.7 | 504.1 | 1 000 |
+| 1 000 | corregida (1 consulta) | 1 | 3.6 | 4.2 | 700 |
+| 5 000 | anterior (N+1) | 10 001 | 1 456.5 | 1 564.6 | 5 000 |
+| 5 000 | corregida (1 consulta) | 1 | 11.1 | 12.0 | 3 500 |
+
+- Consultas: **1 + 2N → 1 constante**, verificado con un interceptor de `DbCommand`.
+- Equivalencia: para cada tamaño, las filas del reporte anterior con estado `Pagado` coinciden
+  campo a campo (`PedidoId`, `Cliente`, `CantidadArticulos`, `Total`) con las del reporte nuevo.
+  La diferencia de filas (100 vs 70, 1 000 vs 700, 5 000 vs 3 500) es el cambio funcional
+  deliberado de excluir los estados no cobrados (30 % sembrado con `Pendiente`/`Rechazado`/`Cancelado`).
+- Los tiempos de la implementación anterior varían entre corridas (JIT, caché de planes, ruido de
+  la máquina); por eso se reportan mediana y media, no una sola corrida. La diferencia de filas
+  también influye: el código anterior procesaba los 100/1 000/5 000 pedidos, el nuevo solo los
+  pagados.
+
+**Pruebas de regresión** (`tests/MercadoVerde.Application.UnitTests/FixesEsperadosTests.cs`, sección
+TICK-204, contra SQLite real para que haya traducción a SQL de por medio):
+
+1. `TICK204_ReporteSinPedidos_DevuelveListaVacia` — reporte vacío sin excepción.
+2. `TICK204_ReporteConUnPedido_DevuelveClienteCantidadYTotal` — cliente, suma de cantidades y total.
+3. `TICK204_ReporteConMultiplesPedidos_UnaFilaPorPedidoYOrdenPorId` — una fila por pedido, orden estable.
+4. `TICK204_PedidoConVariasLineas_SumaCantidadesSinDuplicarTotal` — 3 líneas: cantidad 7 y un solo
+   importe de 99.90 (no se duplica por el join).
+5. `TICK204_PedidoPagadoSinLineas_DevuelveCantidadCero` — `SUM` nulo sobre cero líneas.
+6. `TICK204_SoloPedidosPagados_ExcluyePendienteRechazadoYCancelado` — regla de estados.
+7. `TICK204_PedidosFueraDelRango_NoAparecenYLosBordesSiguenIncluidos` — fuera de rango y bordes cerrados.
+8. `TICK204_ContratoDeRespuesta_ConservaPropiedadesTiposYDecimales` — JSON con `PedidoId`, `Cliente`,
+   `CantidadArticulos`, `Total` (el endpoint serializa en PascalCase, `Program.cs`), tipos numéricos
+   y `49.90` con dos decimales.
+9. `TICK204_ConsultasSql_NoCrecenConElNumeroDePedidos` — rango vacío y 25 pedidos ejecutan **1**
+   consulta cada uno (antes habrían sido 1 y 51).
+
+**Verificación:**
+
+```
+dotnet build MercadoVerde.sln -> Compilación correcta. 0 Advertencia(s), 0 Errores
+dotnet test  MercadoVerde.sln  -> 36 superadas (unitarias) + 1 (integración), 0 fallos, 0 omitidas
+```
+
+Comprobación en vivo del endpoint contra la base de 5 000 pedidos (API en `127.0.0.1:5099`,
+detenida al terminar):
+
+```
+GET /api/reportes/ventas?desde=2026-06-01&hasta=2026-07-01 -> 200, 3 248 filas, 0.056 s
+[{"PedidoId":363,"Cliente":"Cliente 131","CantidadArticulos":4,"Total":207.92}, ...]
+```
+
+Las 3 248 (y no 3 500) filas son el desfase de zona horaria que ya existía: con `desde=2026-05-31`
+la misma consulta devuelve las 3 500 pagadas. Es el rango de fechas de **TICK-306**, sin tocar aquí.
+
+**Posibles efectos colaterales.**
+
+- **Cambio funcional:** el reporte deja de incluir `Pendiente`, `Rechazado` y `Cancelado`. Un
+  consumidor que sumara todo lo que devolvía el endpoint verá importes menores (correcto: solo ventas
+  cobradas). El JSON mantiene estructura, nombres y tipos.
+- La proyección con `p.Cliente != null` genera `INNER JOIN`: un pedido cuyo `ClienteId` no existiera
+  ya no aparece como `"(desconocido)"`, desaparece de la fila. La clave foránea lo hace imposible en
+  esta base; solo pasaría con integridad referencial desactivada.
+- El orden pasa a ser explícito por `Id`. Quien dependiera de un orden distinto (no documentado)
+  lo notaría.
+- El reporte ya no pasa por el `ChangeTracker`: si algún día se esperaba reutilizar esas entidades
+  para escribir, no estarán ahí (hoy nadie lo hace).
+
+**Limitaciones pendientes.**
+
+- No hay índice compuesto `Pedidos(FechaUtc, Estado)`: a escala real conviene uno; requiere
+  migración y quedó fuera por el alcance del ticket.
+- Sin paginación ni tope: un rango de un año sigue devolviendo todas las filas en memoria. La
+  consulta ya es barata, pero la serialización crece linealmente.
+- El desfase de zona horaria del rango sigue abierto (TICK-306).

@@ -1,5 +1,7 @@
 using System.Linq;
 using MercadoVerde.Application.Abstractions;
+using MercadoVerde.Domain;
+using Microsoft.EntityFrameworkCore;
 
 namespace MercadoVerde.Application.Services;
 
@@ -22,29 +24,30 @@ public class ReporteService
 
     // Genera el reporte de ventas de un rango de fechas.
     // En producción la tabla Pedidos tiene cientos de miles de filas.
+    //
+    // Ventas efectivamente cobradas: solo los pedidos Pagado entran al reporte
+    // (Pendiente = cobro sin confirmar, Rechazado/Cancelado = no hubo ingreso).
+    //
+    // Una sola consulta SQL: el filtro por fecha y estado, el nombre del cliente,
+    // la suma de cantidades y el orden se resuelven en la base de datos. La
+    // proyección devuelve únicamente los cuatro campos del DTO, sin materializar
+    // entidades completas ni consultar dentro del bucle (antes: 1 + 2N consultas).
     public List<FilaReporte> GenerarReporteVentas(DateTime desdeUtc, DateTime hastaUtc)
     {
-        var pedidos = _db.Pedidos
-            .Where(p => p.FechaUtc >= desdeUtc && p.FechaUtc <= hastaUtc)
-            .ToList();
-
-        var filas = new List<FilaReporte>();
-        foreach (var pedido in pedidos)
-        {
-            // Por cada pedido se vuelve a la base de datos a traer sus líneas
-            // y el nombre del cliente.
-            var lineas = _db.LineasPedido.Where(l => l.PedidoId == pedido.Id).ToList();
-            var cliente = _db.Clientes.FirstOrDefault(c => c.Id == pedido.ClienteId);
-
-            filas.Add(new FilaReporte
+        return _db.Pedidos
+            .AsNoTracking()
+            .Where(p => p.FechaUtc >= desdeUtc
+                        && p.FechaUtc <= hastaUtc
+                        && p.Estado == EstadoPedido.Pagado)
+            .OrderBy(p => p.Id)
+            .Select(p => new FilaReporte
             {
-                PedidoId = pedido.Id,
-                Cliente = cliente?.Nombre ?? "(desconocido)",
-                CantidadArticulos = lineas.Sum(l => l.Cantidad),
-                Total = pedido.Total
-            });
-        }
-
-        return filas;
+                PedidoId = p.Id,
+                Cliente = p.Cliente != null ? p.Cliente.Nombre : "(desconocido)",
+                // Suma agregada en SQL; (int?) + ?? evita el NULL de SUM sobre un pedido sin líneas.
+                CantidadArticulos = p.Lineas.Sum(l => (int?)l.Cantidad) ?? 0,
+                Total = p.Total
+            })
+            .ToList();
     }
 }

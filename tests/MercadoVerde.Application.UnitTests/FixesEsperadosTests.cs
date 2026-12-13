@@ -6,6 +6,9 @@ using MercadoVerde.Domain;
 using MercadoVerde.Infrastructure.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using System.Data.Common;
+using System.Text.Json;
 
 namespace MercadoVerde.Application.UnitTests;
 
@@ -544,7 +547,252 @@ public class FixesEsperadosTests
         db.Pedidos.Single().Total.Should().Be(pasarela.Montos.Single());
     }
 
-    // ---------- pasarelas de prueba ----------
+    // ====================================================================
+    // TICK-204 — Reporte de ventas sin consultas N+1
+    // (SQLite real: interesa el SQL que genera EF Core, no el proveedor InMemory)
+    // ====================================================================
+    private static readonly DateTime Base204 = new(2026, 1, 15, 12, 0, 0, DateTimeKind.Utc);
+
+    private static Pedido Pedido204(int id, int clienteId, EstadoPedido estado, decimal total,
+        DateTime? fechaUtc = null, params (int ProductoId, int Cantidad)[] lineas)
+    {
+        var pedido = new Pedido
+        {
+            Id = id,
+            ClienteId = clienteId,
+            Estado = estado,
+            FechaUtc = fechaUtc ?? Base204,
+            Subtotal = total,
+            Impuesto = 0m,
+            Total = total
+        };
+
+        foreach (var (productoId, cantidad) in lineas)
+        {
+            pedido.Lineas.Add(new LineaPedido
+            {
+                PedidoId = id,
+                ProductoId = productoId,
+                Cantidad = cantidad,
+                PrecioUnitario = 1m
+            });
+        }
+
+        return pedido;
+    }
+
+    private static TiendaDbContext NuevaBdSqlite(SqliteConnection conn, ContadorConsultas? contador = null)
+    {
+        var builder = new DbContextOptionsBuilder<TiendaDbContext>().UseSqlite(conn);
+        if (contador is not null) builder.AddInterceptors(contador);
+
+        var db = new TiendaDbContext(builder.Options);
+        db.Database.EnsureCreated();
+
+        // Las líneas de pedido apuntan a productos: SQLite sí valida la clave foránea.
+        for (var i = 1; i <= 4; i++)
+            db.Productos.Add(new Producto { Id = i, Nombre = $"Producto {i}", Precio = 1m, Stock = 1000 });
+        db.SaveChanges();
+
+        return db;
+    }
+
+    [Fact]
+    public void TICK204_ReporteSinPedidos_DevuelveListaVacia()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+
+        var filas = new ReporteService(db).GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1));
+
+        filas.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void TICK204_ReporteConUnPedido_DevuelveClienteCantidadYTotal()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.Add(Pedido204(10, 1, EstadoPedido.Pagado, 1234.56m, null, (1, 2), (2, 3)));
+        db.SaveChanges();
+
+        var fila = new ReporteService(db)
+            .GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1))
+            .Should().ContainSingle().Subject;
+
+        fila.PedidoId.Should().Be(10);
+        fila.Cliente.Should().Be("Ana López");
+        fila.CantidadArticulos.Should().Be(5);
+        fila.Total.Should().Be(1234.56m);
+    }
+
+    [Fact]
+    public void TICK204_ReporteConMultiplesPedidos_UnaFilaPorPedidoYOrdenPorId()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.AddRange(
+            new Cliente { Id = 1, Nombre = "Ana López" },
+            new Cliente { Id = 2, Nombre = "Bruno Díaz" });
+        db.Pedidos.AddRange(
+            Pedido204(3, 2, EstadoPedido.Pagado, 30m, null, (1, 1)),
+            Pedido204(1, 1, EstadoPedido.Pagado, 10m, null, (1, 1)),
+            Pedido204(2, 2, EstadoPedido.Pagado, 20m, null, (1, 1)));
+        db.SaveChanges();
+
+        var filas = new ReporteService(db).GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1));
+
+        filas.Select(f => f.PedidoId).Should().Equal(1, 2, 3);
+        filas.Select(f => f.Total).Should().Equal(10m, 20m, 30m);
+        filas.Select(f => f.Cliente).Should().Equal("Ana López", "Bruno Díaz", "Bruno Díaz");
+    }
+
+    [Fact]
+    public void TICK204_PedidoConVariasLineas_SumaCantidadesSinDuplicarTotal()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.Add(Pedido204(7, 1, EstadoPedido.Pagado, 99.90m, null, (1, 2), (2, 1), (3, 4)));
+        db.SaveChanges();
+
+        var filas = new ReporteService(db).GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1));
+
+        // El join con las líneas no debe multiplicar la fila del pedido ni su importe.
+        filas.Should().ContainSingle();
+        filas[0].CantidadArticulos.Should().Be(7);
+        filas[0].Total.Should().Be(99.90m);
+    }
+
+    [Fact]
+    public void TICK204_PedidoPagadoSinLineas_DevuelveCantidadCero()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.Add(Pedido204(1, 1, EstadoPedido.Pagado, 5m));
+        db.SaveChanges();
+
+        var fila = new ReporteService(db)
+            .GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1))
+            .Should().ContainSingle().Subject;
+
+        // SUM sobre cero líneas devuelve NULL en SQL; la fila debe mostrar 0, no romperse.
+        fila.CantidadArticulos.Should().Be(0);
+    }
+
+    [Fact]
+    public void TICK204_SoloPedidosPagados_ExcluyePendienteRechazadoYCancelado()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.AddRange(
+            Pedido204(1, 1, EstadoPedido.Pagado, 10m, null, (1, 1)),
+            Pedido204(2, 1, EstadoPedido.Pendiente, 20m, null, (1, 1)),
+            Pedido204(3, 1, EstadoPedido.Rechazado, 30m, null, (1, 1)),
+            Pedido204(4, 1, EstadoPedido.Cancelado, 40m, null, (1, 1)));
+        db.SaveChanges();
+
+        var filas = new ReporteService(db).GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1));
+
+        // El reporte representa ventas efectivamente cobradas: solo Pagado.
+        filas.Should().ContainSingle();
+        filas[0].PedidoId.Should().Be(1);
+        filas[0].Total.Should().Be(10m);
+    }
+
+    [Fact]
+    public void TICK204_PedidosFueraDelRango_NoAparecenYLosBordesSiguenIncluidos()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.AddRange(
+            Pedido204(1, 1, EstadoPedido.Pagado, 10m, Base204.AddSeconds(-1), (1, 1)),
+            Pedido204(2, 1, EstadoPedido.Pagado, 20m, Base204, (1, 1)),
+            Pedido204(3, 1, EstadoPedido.Pagado, 30m, Base204.AddDays(1), (1, 1)),
+            Pedido204(4, 1, EstadoPedido.Pagado, 40m, Base204.AddDays(1).AddSeconds(1), (1, 1)));
+        db.SaveChanges();
+
+        var filas = new ReporteService(db).GenerarReporteVentas(Base204, Base204.AddDays(1));
+
+        // Rango cerrado por ambos extremos, igual que el contrato anterior (TICK-306 aparte).
+        filas.Select(f => f.PedidoId).Should().Equal(2, 3);
+    }
+
+    [Fact]
+    public void TICK204_ContratoDeRespuesta_ConservaPropiedadesTiposYDecimales()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        using var db = NuevaBdSqlite(conn);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        db.Pedidos.Add(Pedido204(1, 1, EstadoPedido.Pagado, 49.90m, null, (1, 2)));
+        db.SaveChanges();
+
+        var fila = new ReporteService(db)
+            .GenerarReporteVentas(Base204.AddDays(-1), Base204.AddDays(1))
+            .Should().ContainSingle().Subject;
+
+        // El endpoint serializa sin política de nombres (PascalCase), ver Program.cs.
+        var json = JsonSerializer.Serialize(fila, new JsonSerializerOptions { PropertyNamingPolicy = null });
+        using var doc = JsonDocument.Parse(json);
+        var props = doc.RootElement.EnumerateObject().Select(p => p.Name).ToList();
+
+        props.Should().Equal("PedidoId", "Cliente", "CantidadArticulos", "Total");
+        doc.RootElement.GetProperty("PedidoId").ValueKind.Should().Be(JsonValueKind.Number);
+        doc.RootElement.GetProperty("CantidadArticulos").ValueKind.Should().Be(JsonValueKind.Number);
+        doc.RootElement.GetProperty("Cliente").GetString().Should().Be("Ana López");
+        doc.RootElement.GetProperty("Total").GetDecimal().Should().Be(49.90m);
+        fila.Total.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture).Should().Be("49.90");
+    }
+
+    [Fact]
+    public void TICK204_ConsultasSql_NoCrecenConElNumeroDePedidos()
+    {
+        const int cantidadPedidos = 25;
+
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        var contador = new ContadorConsultas();
+        using var db = NuevaBdSqlite(conn, contador);
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana López" });
+        for (var i = 1; i <= cantidadPedidos; i++)
+            db.Pedidos.Add(Pedido204(i, 1, EstadoPedido.Pagado, i, null, (1, 1), (2, 2)));
+        db.SaveChanges();
+
+        var servicio = new ReporteService(db);
+        var desde = Base204.AddDays(-1);
+        var hasta = Base204.AddDays(1);
+
+        contador.Reiniciar();
+        var sinPedidos = servicio.GenerarReporteVentas(Base204.AddDays(5), Base204.AddDays(6)); // rango vacío
+        var consultasSinPedidos = contador.Ejecutadas;
+
+        contador.Reiniciar();
+        var todas = servicio.GenerarReporteVentas(desde, hasta);        // 25 pedidos en el rango
+        var consultasVeinticinco = contador.Ejecutadas;
+
+        sinPedidos.Should().BeEmpty();
+        todas.Should().HaveCount(cantidadPedidos);
+
+        // El patrón anterior era 1 + 2N (51 consultas con 25 pedidos); ahora es constante.
+        consultasSinPedidos.Should().Be(1);
+        consultasVeinticinco.Should().Be(1);
+        consultasVeinticinco.Should().Be(consultasSinPedidos);
+
+        var sql = contador.Sentencias.Single();
+        sql.Should().Contain("SUM(");
+    }
 
     private sealed class PasarelaAprueba : IPasarelaPagoService
     {
@@ -599,6 +847,41 @@ public class FixesEsperadosTests
         {
             Llamadas++;
             return _respuesta();
+        }
+    }
+
+    /// <summary>Cuenta las sentencias SQL que EF Core envía al proveedor.</summary>
+    private sealed class ContadorConsultas : DbCommandInterceptor
+    {
+        public int Ejecutadas { get; private set; }
+
+        public List<string> Sentencias { get; } = new();
+
+        public void Reiniciar()
+        {
+            Ejecutadas = 0;
+            Sentencias.Clear();
+        }
+
+        public override DbDataReader ReaderExecuted(
+            DbCommand command, CommandExecutedEventData eventData, DbDataReader result)
+        {
+            Registrar(command);
+            return result;
+        }
+
+        public override ValueTask<DbDataReader> ReaderExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData,
+            DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            Registrar(command);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Registrar(DbCommand command)
+        {
+            Ejecutadas++;
+            Sentencias.Add(command.CommandText);
         }
     }
 }
