@@ -2,6 +2,7 @@ using System.Linq;
 using MercadoVerde.Application.Abstractions;
 using MercadoVerde.Application.Dtos;
 using MercadoVerde.Domain;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -50,13 +51,21 @@ public class PedidoService
             Estado = EstadoPedido.Pendiente
         };
 
-        // 1) Construir líneas y subtotal
+        // 1) Construir líneas y subtotal. Los productos se leen una sola vez y quedan
+        //    rastreados por este mismo contexto: la reserva de inventario y el pedido se
+        //    guardan juntos en el mismo SaveChanges.
         decimal subtotal = 0m;
+        var productosPorId = new Dictionary<int, Producto>();
         foreach (var l in dto.Lineas)
         {
-            var producto = _db.Productos.FirstOrDefault(p => p.Id == l.ProductoId);
-            if (producto == null)
-                throw new InvalidOperationException($"Producto {l.ProductoId} no existe.");
+            if (!productosPorId.TryGetValue(l.ProductoId, out var producto))
+            {
+                producto = _db.Productos.FirstOrDefault(p => p.Id == l.ProductoId);
+                if (producto == null)
+                    throw new InvalidOperationException($"Producto {l.ProductoId} no existe.");
+
+                productosPorId[l.ProductoId] = producto;
+            }
 
             var linea = new LineaPedido
             {
@@ -90,38 +99,133 @@ public class PedidoService
         pedido.Impuesto = impuesto;
         pedido.Total = total;
 
-        // 4) Registrar el pedido como Pendiente antes de cobrar: si el resultado del
-        //    cobro queda indeterminado, la operación tiene que dejar rastro auditable.
-        _db.Pedidos.Add(pedido);
-        _db.SaveChanges();
+        // 4) Reservar las existencias y registrar el pedido como Pendiente en un único
+        //    SaveChanges: pedido e inventario se confirman (o se revierten) en la misma
+        //    transacción, y no se retiene ninguna transacción mientras se espera a la
+        //    pasarela. Si otro cliente se llevó las unidades, aquí se corta sin cobrar.
+        Reservar(pedido, productosPorId);
 
         // 5) Cobrar. No hay reintento: un error de comunicación deja el resultado
         //    indeterminado y reintentar a ciegas podría cobrar dos veces.
         var conciliacion = CobrarYConciliar(pedido);
 
-        // 6) Decidir el estado del pedido a partir de la conciliación.
-        pedido.Estado = conciliacion switch
-        {
-            Conciliacion.Cobrado => EstadoPedido.Pagado,
-            Conciliacion.Rechazado => EstadoPedido.Rechazado,
-            _ => EstadoPedido.Pendiente
-        };
+        // 6) Conciliar el estado del pedido con la reserva: el cobro confirmado consume
+        //    la reserva, el rechazo la libera y lo indeterminado la mantiene.
+        AplicarConciliacion(pedido, conciliacion, productosPorId);
 
-        // 7) Inventario: solo se descuenta con el cobro confirmado. Rechazado libera la
-        //    reserva (nunca se descontó) y Pendiente la mantiene hasta verificar.
-        if (conciliacion == Conciliacion.Cobrado)
-        {
-            foreach (var linea in pedido.Lineas)
-                _inventario.DescontarStock(linea.ProductoId, linea.Cantidad);
-        }
+        // 7) Persistir estado y movimiento de inventario en un solo SaveChanges, antes de
+        //    cualquier paso que pueda fallar por sí solo (por ejemplo el comprobante).
+        PersistirResultado(pedido);
 
         // 8) Generar el comprobante de confirmación que se envía por correo al cliente.
         GenerarLineaComprobante(pedido);
 
-        // 9) Persistir el estado final del pedido
-        _db.SaveChanges();
-
         return pedido;
+    }
+
+    /// <summary>
+    /// Reserva el inventario del pedido completo y lo guarda como Pendiente en un único
+    /// SaveChanges. Primero valida todas las líneas (agregadas por producto) para no
+    /// descontar nada si a un solo producto le faltan existencias; si otro cliente se
+    /// adelantó entre la lectura y el guardado, EF Core lanza DbUpdateConcurrencyException
+    /// y el pedido no se registra ni se cobra.
+    /// </summary>
+    private void Reservar(Pedido pedido, IDictionary<int, Producto> productosPorId)
+    {
+        try
+        {
+            foreach (var grupo in pedido.Lineas.GroupBy(l => l.ProductoId))
+                _inventario.ValidarDisponibilidad(productosPorId[grupo.Key], grupo.Sum(l => l.Cantidad));
+
+            foreach (var linea in pedido.Lineas)
+                _inventario.DescontarStock(productosPorId[linea.ProductoId], linea.Cantidad);
+
+            pedido.Estado = EstadoPedido.Pendiente;
+            _db.Pedidos.Add(pedido);
+
+            // Una sola llamada: el pedido y todas las líneas de inventario, o nada.
+            _db.SaveChanges();
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            _logger.LogWarning(ex,
+                "Conflicto de inventario al reservar el pedido del cliente {ClienteId}: las existencias " +
+                "cambiaron desde la lectura. No se cobra y se pide reintentar.",
+                pedido.ClienteId);
+            throw new ConflictoInventarioException(
+                "Las existencias cambiaron. Actualice el pedido.", ex);
+        }
+        catch (ConflictoInventarioException ex)
+        {
+            _logger.LogWarning(
+                "Pedido del cliente {ClienteId} sin reserva: {Motivo}. No se cobra.",
+                pedido.ClienteId, ex.Message);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Traduce la conciliación del cobro al estado del pedido y al inventario ya
+    /// reservado: aprobado consume la reserva, rechazado la libera una sola vez y
+    /// cualquier resultado incierto la mantiene hasta verificar con la pasarela.
+    /// </summary>
+    private void AplicarConciliacion(Pedido pedido, Conciliacion conciliacion,
+        IDictionary<int, Producto> productosPorId)
+    {
+        switch (conciliacion)
+        {
+            case Conciliacion.Cobrado:
+                pedido.Estado = EstadoPedido.Pagado;
+                break;
+            case Conciliacion.Rechazado:
+                LiberarReserva(pedido, productosPorId);
+                break;
+            default:
+                pedido.Estado = EstadoPedido.Pendiente;
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Devuelve al stock las unidades reservadas y marca el pedido como Rechazado. Solo
+    /// actúa si la reserva sigue vigente (Pendiente), de modo que un mismo pedido no
+    /// pueda devolver inventario dos veces.
+    /// </summary>
+    private void LiberarReserva(Pedido pedido, IDictionary<int, Producto> productosPorId)
+    {
+        if (pedido.Estado != EstadoPedido.Pendiente)
+            return;
+
+        foreach (var linea in pedido.Lineas)
+        {
+            if (productosPorId.TryGetValue(linea.ProductoId, out var producto))
+                _inventario.DevolverStock(producto, linea.Cantidad);
+        }
+
+        pedido.Estado = EstadoPedido.Rechazado;
+    }
+
+    /// <summary>
+    /// Persiste el estado final del pedido y el movimiento de inventario en un único
+    /// SaveChanges. Un conflicto de concurrencia al devolver stock se registra con el id
+    /// del pedido (nunca queda invisible) y se propaga como conflicto de inventario: el
+    /// pedido conserva su estado anterior y queda para conciliación.
+    /// </summary>
+    private void PersistirResultado(Pedido pedido)
+    {
+        try
+        {
+            _db.SaveChanges();
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            _logger.LogError(ex,
+                "Pedido {PedidoId}: conflicto de inventario al guardar el resultado del cobro. " +
+                "El pedido queda en su estado anterior y requiere conciliación manual.",
+                pedido.Id);
+            throw new ConflictoInventarioException(
+                "Las existencias cambiaron mientras se procesaba el cobro. El pedido requiere conciliación.", ex);
+        }
     }
 
     /// <summary>

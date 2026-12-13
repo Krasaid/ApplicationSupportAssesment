@@ -169,3 +169,35 @@ Pedido 2:  "cobro aprobado por 28.2500, referencia c4c743d2..."                 
 ```
 
 `dotnet test`: 4 correctas, 0 con error, 2 omitidas (TICK-202 y TICK-203, aún sin corregir).
+
+> Nota de TICK-201: el "se descuenta / no se toca" de esta tabla se lee ahora como **reserva**: el stock se reserva antes de cobrar y el rechazo lo devuelve. Las reglas de estado no cambian.
+
+### TICK-201 — dos clientes comprando la última unidad
+
+- **Síntoma:** con una sola unidad en stock, dos pedidos simultáneos terminaban los dos en `Pagado` y el producto quedaba en 0 habiendo vendido 2 (o, con el código anterior, con dos `SaveChanges` separados y un fallo en medio, con inventario descontado a medias).
+- **Causa:** el código validaba y descontaba **sin protección**: `Producto.Stock` no era token de concurrencia, así que el `UPDATE` no verificaba el valor leído, y cada `InventarioService.DescontarStock` hacía su propio `SaveChanges`. Dos lecturas del mismo `Stock = 1` producían dos descuentos válidos para la base.
+- **Antes → después:**
+  1. `TiendaDbContext.cs:26` — `Property(p => p.Stock).IsConcurrencyToken()`. El `UPDATE` pasa a ser `SET Stock = @nuevo WHERE Id = @id AND Stock = @stockOriginal`; si otro ya lo cambió, 0 filas afectadas → `DbUpdateConcurrencyException`.
+  2. `InventarioService.cs` — se eliminó el `SaveChanges()` de cada movimiento. `DescontarStock(Producto, int)` valida cantidad (`ArgumentOutOfRangeException` si ≤ 0) y disponibilidad, y descuenta; `DevolverStock(Producto, int)` devuelve con `checked` para que un desborde sea error y no un stock negativo; `ValidarDisponibilidad` centraliza la regla. Las sobrecargas por `productoId` se conservan como compatibilidad.
+  3. `PedidoService.cs` — `Reservar()` valida el pedido **completo** (cantidades agrupadas por producto) antes de tocar una sola unidad, descuenta todas las líneas, marca el pedido `Pendiente` y hace **un único `SaveChanges`**: pedido + inventario en la misma transacción, o nada.
+  4. `PedidoService.LiberarReserva()` — solo actúa si la reserva sigue vigente (`Pendiente`), devuelve las unidades y marca `Rechazado`; `PersistirResultado()` guarda estado y devolución juntos y convierte un conflicto de concurrencia en `Error` de log con el id del pedido + `ConflictoInventarioException`.
+  5. `ApiControllers.cs` — `POST /api/pedidos` traduce `ConflictoInventarioException` a **409 Conflict** (`{"mensaje": …}`), `ArgumentOutOfRangeException` e `InvalidOperationException` a **400**. Antes todo caía como 500.
+- **Por qué es correcto:** la decisión de vender deja de depender de lo que leyó cada petición y pasa a depender de lo que hay en la base en el momento del `UPDATE` (concurrencia optimista, sin bloquear filas mientras se cobra). La reserva se confirma **antes** de hablar con la pasarela, así que el stock se aparta de verdad y no se mantiene ninguna transacción abierta esperando a un tercero; el conflicto se detecta **antes** de cobrar, de modo que el cliente rechazado nunca queda con cargo. La devolución es simétrica a la reserva (mismas líneas, mismas cantidades) y guarded por estado, así que un mismo pedido no puede devolver inventario dos veces.
+- **Pruebas de regresión** (`FixesEsperadosTests`, SQLite real porque el proveedor InMemory no aplica tokens de concurrencia):
+  - `TICK201_DosPedidosConcurrentes_ConUnaUnidad_SoloUnoReserva` — dos contextos leen `Stock = 1`, el primero paga, el segundo recibe `ConflictoInventarioException`, la pasarela del segundo registra **0 llamadas** y la base queda con `Stock = 0` y **un** pedido. Comprobado que falla si se quita el `IsConcurrencyToken` (con el token: 1 correcta; sin él: 1 con error).
+  - `TICK201_PagoRechazado_DevuelveElStockReservado` — rechazo con tres unidades reservadas en dos líneas: el stock vuelve a 5 y el pedido queda `Rechazado`.
+  - `TICK201_PedidoConProductoAgotado_NoDescuentaNingunProducto` — pedido de dos productos con uno agotado: ni descuento parcial, ni pedido, ni cobro.
+- **Verificación real** contra PostgreSQL (API en puerto temporal, producto 1 "Audífonos Bluetooth" con stock 1, dos `POST /api/pedidos` simultáneos):
+
+```
+A -> 200  {"Id":18,...,"Estado":0 (Pendiente por timeout de la pasarela simulada),...}
+B -> 409  {"mensaje":"Las existencias cambiaron. Actualice el pedido."}
+stock final -> [{"Id":1,...,"Stock":0}]        (0, nunca -1, y un solo pedido)
+```
+- **Efectos colaterales declarados:**
+  - El stock ahora se **reserva antes** de cobrar: un resultado indeterminado (`Pendiente`) deja unidades apartadas hasta la conciliación, que es justo lo que pide TICK-205. Un pedido abandonado en `Pendiente` bloquea su stock hasta que alguien lo libere; liberar por antigüedad es un trabajo aparte.
+  - No hay reintento automático ni clave de idempotencia: ante un 409 el cliente debe releer existencias y rehacer el pedido (`"Actualice el pedido"`).
+  - "Stock insuficiente" deja de ser 500 y pasa a 409, igual que el conflicto de concurrencia: los dos son "no se puede surtir ahora". El panel (`frontend/lib/api.ts`) todavía no distingue el 409, así que muestra un pedido incompleto; corregirlo es del bloque del panel (TICK-3xx).
+  - El comprobante se genera **después** de persistir estado e inventario: si el envío/armado del comprobante falla (por ejemplo `cliente.Email` nulo, defecto de TICK-204), el pedido y el stock ya quedaron conciliados en vez de perderse.
+  - `Pedido.ReferenciaPago` sigue sin existir (TICK-205); aquí no cambia.
+

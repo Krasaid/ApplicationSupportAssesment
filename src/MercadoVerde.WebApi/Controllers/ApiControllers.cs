@@ -32,8 +32,26 @@ public class PedidosController : ControllerBase
     [HttpPost]
     public IActionResult Crear([FromBody] CrearPedidoDto dto)
     {
-        var pedido = _pedidos.CrearPedido(dto);
-        return Ok(pedido);
+        try
+        {
+            return Ok(_pedidos.CrearPedido(dto));
+        }
+        catch (ConflictoInventarioException ex)
+        {
+            // Existencias agotadas o cambiadas entre la lectura y la reserva: el cliente
+            // recibe un 409 con el motivo, nunca un 500, y no se cobra nada.
+            return Conflict(new { mensaje = ex.Message });
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            // Cantidad no positiva u otro argumento inválido del pedido.
+            return BadRequest(new { mensaje = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Regla de negocio incumplida (cliente o producto inexistente).
+            return BadRequest(new { mensaje = ex.Message });
+        }
     }
 }
 

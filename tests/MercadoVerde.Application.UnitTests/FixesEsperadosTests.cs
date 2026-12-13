@@ -126,6 +126,111 @@ public class FixesEsperadosTests
         repo.BuscarPorNombre("' OR 1=1 --").Should().BeEmpty();
     }
 
+    // ====================================================================
+    // TICK-201 — Control de inventario y concurrencia
+    // (SQLite real: el proveedor InMemory no aplica tokens de concurrencia)
+    // ====================================================================
+    [Fact]
+    public void TICK201_DosPedidosConcurrentes_ConUnaUnidad_SoloUnoReserva()
+    {
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+
+        TiendaDbContext NuevoContexto() => new(
+            new DbContextOptionsBuilder<TiendaDbContext>().UseSqlite(conn).Options);
+
+        CrearPedidoDto DtoDe(int clienteId) => new()
+        {
+            ClienteId = clienteId,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        };
+
+        using (var setup = NuevoContexto())
+        {
+            setup.Database.EnsureCreated();
+            setup.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+            setup.Clientes.Add(new Cliente { Id = 2, Nombre = "Beto", Email = "beto@example.com" });
+            setup.Productos.Add(new Producto { Id = 1, Nombre = "Última unidad", Precio = 100m, Stock = 1, Activo = true });
+            setup.SaveChanges();
+        }
+
+        // Dos clientes, dos contextos independientes: ambos leen la misma unidad libre.
+        using var dbA = NuevoContexto();
+        using var dbB = NuevoContexto();
+        dbA.Productos.Single().Stock.Should().Be(1);
+        dbB.Productos.Single().Stock.Should().Be(1);
+
+        var pasarelaA = new PasarelaContable();
+        var pasarelaB = new PasarelaContable();
+
+        var pedidoA = NuevoServicio(dbA, pasarelaA).CrearPedido(DtoDe(1));
+        pedidoA.Estado.Should().Be(EstadoPedido.Pagado);
+        pasarelaA.Llamadas.Should().Be(1);
+
+        // El segundo llegó tarde: la unidad ya no está. Conflicto, no una segunda venta.
+        var act = () => NuevoServicio(dbB, pasarelaB).CrearPedido(DtoDe(2));
+        act.Should().Throw<ConflictoInventarioException>();
+
+        // Ni se cobró ni se guardó el pedido del segundo cliente.
+        pasarelaB.Llamadas.Should().Be(0);
+
+        using var dbFinal = NuevoContexto();
+        dbFinal.Productos.Single().Stock.Should().Be(0);
+        dbFinal.Pedidos.Count().Should().Be(1);
+    }
+
+    [Fact]
+    public void TICK201_PagoRechazado_DevuelveElStockReservado()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 50m, Stock = 5, Activo = true });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaRechaza()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas =
+            {
+                new LineaPedidoDto { ProductoId = 1, Cantidad = 2 },
+                new LineaPedidoDto { ProductoId = 1, Cantidad = 1 }
+            }
+        });
+
+        // 5 unidades - 3 reservadas + 3 devueltas: la reserva se libera UNA sola vez.
+        pedido.Estado.Should().Be(EstadoPedido.Rechazado);
+        db.Productos.Single().Stock.Should().Be(5);
+        db.Pedidos.Single().Estado.Should().Be(EstadoPedido.Rechazado);
+    }
+
+    [Fact]
+    public void TICK201_PedidoConProductoAgotado_NoDescuentaNingunProducto()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Disponible", Precio = 10m, Stock = 5, Activo = true });
+        db.Productos.Add(new Producto { Id = 2, Nombre = "Agotado", Precio = 10m, Stock = 0, Activo = true });
+        db.SaveChanges();
+
+        var pasarela = new PasarelaContable();
+        var act = () => NuevoServicio(db, pasarela).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas =
+            {
+                new LineaPedidoDto { ProductoId = 1, Cantidad = 2 },
+                new LineaPedidoDto { ProductoId = 2, Cantidad = 1 }
+            }
+        });
+
+        // Ni descuento parcial ni cobro: el pedido se rechaza antes de reservar.
+        act.Should().Throw<ConflictoInventarioException>();
+        db.Productos.Single(p => p.Id == 1).Stock.Should().Be(5);
+        db.Productos.Single(p => p.Id == 2).Stock.Should().Be(0);
+        db.Pedidos.Should().BeEmpty();
+        pasarela.Llamadas.Should().Be(0);
+    }
+
     // ---------- pasarelas de prueba ----------
 
     private sealed class PasarelaAprueba : IPasarelaPagoService
@@ -138,5 +243,22 @@ public class FixesEsperadosTests
     {
         public ResultadoCobro Cobrar(decimal monto, string descripcion)
             => throw new TimeoutException("Proveedor de pago caído (simulado).");
+    }
+
+    private sealed class PasarelaRechaza : IPasarelaPagoService
+    {
+        public ResultadoCobro Cobrar(decimal monto, string descripcion)
+            => new() { Aprobado = false };
+    }
+
+    private sealed class PasarelaContable : IPasarelaPagoService
+    {
+        public int Llamadas { get; private set; }
+
+        public ResultadoCobro Cobrar(decimal monto, string descripcion)
+        {
+            Llamadas++;
+            return new() { Aprobado = true, Referencia = $"TEST-{Llamadas}" };
+        }
     }
 }

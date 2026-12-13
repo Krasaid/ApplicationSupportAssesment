@@ -18,6 +18,13 @@ public class TiendaDbContext : DbContext, ITiendaDbContext
     {
         modelBuilder.Entity<Producto>().Property(p => p.Precio).HasColumnType("decimal(18,2)");
         modelBuilder.Entity<Pedido>().Property(p => p.Total).HasColumnType("decimal(18,2)");
+
+        // Concurrencia optimista sobre las existencias: EF Core añade
+        // "WHERE Stock = @stockOriginal" al UPDATE, de modo que dos pedidos que leyeron
+        // la misma unidad no pueden descontarla los dos (el segundo recibe
+        // DbUpdateConcurrencyException en lugar de dejar la venta duplicada).
+        modelBuilder.Entity<Producto>().Property(p => p.Stock).IsConcurrencyToken();
+
         base.OnModelCreating(modelBuilder);
     }
 }
