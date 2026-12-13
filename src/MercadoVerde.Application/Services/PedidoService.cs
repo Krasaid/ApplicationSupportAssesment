@@ -77,17 +77,14 @@ public class PedidoService
             subtotal += producto.Precio * l.Cantidad;
         }
 
-        // 2) Aplicar cupón (si viene)
+        // 2) Aplicar cupón (si viene). Un código inexistente, inactivo o vencido deja el
+        //    pedido sin descuento; la vigencia se compara siempre contra UTC.
         decimal descuento = 0m;
         if (!string.IsNullOrWhiteSpace(dto.CodigoCupon))
         {
-            var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == dto.CodigoCupon);
-
-            // Validar vigencia del cupón
-            if (cupon.FechaExpiracionUtc >= DateTime.Now && cupon.Activo)
-            {
-                descuento = subtotal * (cupon.PorcentajeDescuento / 100m);
-            }
+            var codigo = dto.CodigoCupon.Trim();
+            var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == codigo);
+            descuento = CalcularDescuento(cupon, subtotal, DateTime.UtcNow);
         }
 
         // 3) Calcular impuesto y total
@@ -293,10 +290,29 @@ public class PedidoService
     private static bool ConfirmaQueNoHuboCobro(Exception ex) =>
         ex is ArgumentException or FormatException or NotSupportedException;
 
+    // Un cupón solo descuenta si existe, está activo y no alcanzó su fecha de expiración
+    // (que está almacenada en UTC). Cualquier otro caso deja el descuento en cero.
+    private static decimal CalcularDescuento(Cupon? cupon, decimal subtotal, DateTime fechaUtc)
+    {
+        if (cupon is null || !cupon.Activo || cupon.FechaExpiracionUtc <= fechaUtc)
+            return 0m;
+
+        return subtotal * (cupon.PorcentajeDescuento / 100m);
+    }
+
     // Envía el comprobante por correo. El email del cliente puede no estar registrado.
     public string GenerarLineaComprobante(Pedido pedido)
     {
         var cliente = _db.Clientes.FirstOrDefault(c => c.Id == pedido.ClienteId);
+
+        if (string.IsNullOrWhiteSpace(cliente?.Email))
+        {
+            _logger.LogWarning(
+                "Pedido {PedidoId}: el cliente {ClienteId} no tiene email registrado; el comprobante no se puede enviar por correo.",
+                pedido.Id, pedido.ClienteId);
+            return $"Comprobante para cliente {pedido.ClienteId} (sin email) - Total: {pedido.Total:C}";
+        }
+
         return $"Comprobante para {cliente.Email.ToUpper()} - Total: {pedido.Total:C}";
     }
 }

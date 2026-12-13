@@ -198,6 +198,67 @@ stock final -> [{"Id":1,...,"Stock":0}]        (0, nunca -1, y un solo pedido)
   - El stock ahora se **reserva antes** de cobrar: un resultado indeterminado (`Pendiente`) deja unidades apartadas hasta la conciliación, que es justo lo que pide TICK-205. Un pedido abandonado en `Pendiente` bloquea su stock hasta que alguien lo libere; liberar por antigüedad es un trabajo aparte.
   - No hay reintento automático ni clave de idempotencia: ante un 409 el cliente debe releer existencias y rehacer el pedido (`"Actualice el pedido"`).
   - "Stock insuficiente" deja de ser 500 y pasa a 409, igual que el conflicto de concurrencia: los dos son "no se puede surtir ahora". El panel (`frontend/lib/api.ts`) todavía no distingue el 409, así que muestra un pedido incompleto; corregirlo es del bloque del panel (TICK-3xx).
-  - El comprobante se genera **después** de persistir estado e inventario: si el envío/armado del comprobante falla (por ejemplo `cliente.Email` nulo, defecto de TICK-204), el pedido y el stock ya quedaron conciliados en vez de perderse.
+  - El comprobante se genera **después** de persistir estado e inventario: si el envío/armado del comprobante falla, el pedido y el stock ya quedaron conciliados en vez de perderse. El caso `cliente.Email` nulo ("defecto de TICK-204" en una versión anterior de esta nota) es en realidad TICK-203 y quedó corregido ahí.
   - `Pedido.ReferenciaPago` sigue sin existir (TICK-205); aquí no cambia.
 
+
+### TICK-203 — 500 al confirmar el pedido: cupón inexistente, vigencia en hora local y cliente sin email
+
+El ticket tiene **dos causas independientes** en el mismo camino, y el log de producción muestra las dos:
+
+```
+2026-06-02 09:31:07.220 INFO  [PedidosController] POST /api/pedidos cliente=2 lineas=2
+2026-06-02 09:31:07.244 ERROR [PedidosController] Unhandled exception
+System.NullReferenceException: Object reference not set to an instance of an object.
+2026-06-02 10:02:55.530 INFO  [PedidosController] POST /api/pedidos cliente=1 cupon=PROMO50 lineas=1
+2026-06-02 10:02:55.531 ERROR [PedidosController] Unhandled exception
+System.NullReferenceException: Object reference not set to an instance of an object.
+```
+
+**Causa A — cupón inexistente.** `PedidoService.cs` hacía `FirstOrDefault` y usaba el resultado sin comprobar nulo:
+
+```csharp
+var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == dto.CodigoCupon);
+if (cupon.FechaExpiracionUtc >= DateTime.Now && cupon.Activo)   // ← NRE si cupon == null
+```
+
+`PROMO50` se anunció hoy y todavía no está cargado en `Cupones`: cualquier pedido con ese código lanzaba `NullReferenceException` y `ApiControllers` la traducía a **500**.
+
+**Causa B — vigencia comparada en hora local.** `FechaExpiracionUtc` está en UTC, pero se comparaba contra `DateTime.Now` (hora local del servidor). Con el servidor en El Salvador (UTC−6) un cupón vencido hace menos de 6 horas **seguía aplicando descuento**. Además la comparación era `>=`, así que el cupón seguía siendo válido exactamente en su instante de expiración.
+
+**Causa C (el "cliente en particular").** `GenerarLineaComprobante` hacía `cliente.Email.ToUpper()` sin comprobar el email; `SeedData.cs:22` siembra a Bruno Díaz (`cliente=2`) con `Email = null`. Se rompía después de cobrar y de descontar stock.
+
+**Antes → después:**
+
+1. `PedidoService.cs` — la regla queda en un método privado, `CalcularDescuento(Cupon? cupon, decimal subtotal, DateTime fechaUtc)`:
+   ```csharp
+   if (cupon is null || !cupon.Activo || cupon.FechaExpiracionUtc <= fechaUtc)
+       return 0m;
+   return subtotal * (cupon.PorcentajeDescuento / 100m);
+   ```
+   Se le pasa `DateTime.UtcNow` y el código del DTO se `Trim()`ea antes de buscar.
+2. `PedidoService.GenerarLineaComprobante` — si el cliente no existe o no tiene email, deja un `LogWarning` con `PedidoId`/`ClienteId` y devuelve una línea de comprobante sin correo, en vez de lanzar.
+3. Un cupón inválido (inexistente, inactivo, vencido, en blanco) **no rompe el pedido**: se procesa sin descuento. Es el comportamiento que ya tenía el sistema para un cupón inactivo o vencido, así que se conserva; qué hacer con el aviso ("cupón inválido") es decisión de negocio y no se inventa aquí.
+
+**Por qué es correcto:** las tres salidas dependen ahora de datos verificados (referencia no nula, estado activo, fecha comparable) en vez de confiar en que la base entregue el cupón y en que la hora del servidor sea UTC. `DateTime.UtcNow` usa la misma referencia que la columna `FechaExpiracionUtc`, así que el resultado no cambia con la zona horaria del servidor. La cadena de correo ya no es un punto único de fallo de un pedido ya cobrado.
+
+**Pruebas de regresión** (`FixesEsperadosTests`):
+- `TICK203_CuponInexistente_NoLanzaNullReference` — reactivada (estaba `Skip`).
+- `TICK203_CuponVencidoEnUtc_NoAplicaDescuento` — cupón que venció hace 1 hora UTC; con `DateTime.Now` en un servidor por detrás de UTC se aplicaba el descuento.
+- `TICK203_CuponInactivo_NoAplicaDescuento` y `TICK203_CuponVigente_AplicaElDescuento` (con espacios alrededor del código: 10 % sobre 100 = 10).
+- `TICK203_ClienteSinEmail_NoRompeLaCreacionDelPedido` — cliente con `Email = null`: el pedido se crea y queda persistido.
+
+Las cuatro primeras pruebas nuevas se ejecutaron **antes** del cambio: 4 con error (incluidas la de cupón vencido y la de cliente sin email), y después: 11 correctas, 0 con error, 1 omitida (TICK-202).
+
+**Verificación real** contra PostgreSQL (base recién sembrada `mercadoverde_tick203`, API en puerto temporal):
+
+```
+1) cliente 2 SIN email            -> 200 | Descuento 0     | Total 17.515
+2) cupón inexistente PROMO50      -> 200 | Descuento 0     | Total 17.515
+3) cupón EXPIRADO                 -> 200 | Descuento 0     | Total 17.515
+4) cupón BIENVENIDA10 (con espacios) -> 200 | Descuento 1.55 | Total 15.965   (10 % de 15.50)
+```
+
+**Posible regresión declarada:** los cupones que vencen **exactamente** ahora pasan a considerarse vencidos (antes `>=` los aceptaba en ese instante). Si negocio quiere incluir el segundo de cierre, basta cambiar `<=` por `<` en `CalcularDescuento`. Un cupón inexistente sigue sin avisar al cliente (sin descuento y pedido normal).
+
+**Pendiente en este ticket:** no se toca el límite de descuento de $15 (Parte 4, commit aparte). La sección D6 de la Parte 2 ya documenta que `TICK-202` comparte archivo con este defecto.

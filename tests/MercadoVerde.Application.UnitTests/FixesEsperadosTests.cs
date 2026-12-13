@@ -60,7 +60,7 @@ public class FixesEsperadosTests
     // ====================================================================
     // TICK-203 — Un cupón inexistente no debe reventar con NullReference (500)
     // ====================================================================
-    [Fact(Skip = "Esperando fix de TICK-203: un código de cupón inexistente no debe lanzar NullReferenceException.")]
+    [Fact]
     public void TICK203_CuponInexistente_NoLanzaNullReference()
     {
         using var db = NuevaBdEnMemoria();
@@ -78,6 +78,97 @@ public class FixesEsperadosTests
         // Aceptable: ignorar el cupón inválido (descuento 0) o un error de dominio
         // controlado. Lo que NO es aceptable es la NullReferenceException actual.
         act.Should().NotThrow<NullReferenceException>();
+    }
+
+    [Fact]
+    public void TICK203_CuponVencidoEnUtc_NoAplicaDescuento()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 100m, Stock = 10, Activo = true });
+        // Venció hace una hora según UTC. La hora local del servidor puede ir por
+        // detrás de UTC: comparar contra DateTime.Now aceptaría el cupón vencido.
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "VENCIDO", PorcentajeDescuento = 20m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddHours(-1), Activo = true
+        });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "VENCIDO",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(0m);
+    }
+
+    [Fact]
+    public void TICK203_CuponInactivo_NoAplicaDescuento()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 100m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "APAGADO", PorcentajeDescuento = 20m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(1), Activo = false
+        });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "APAGADO",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(0m);
+    }
+
+    [Fact]
+    public void TICK203_CuponVigente_AplicaElDescuento()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 100m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddHours(1), Activo = true
+        });
+        db.SaveChanges();
+
+        // Con espacios alrededor: se recorta el código antes de buscar.
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "  BIENVENIDA10  ",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(10m);
+    }
+
+    [Fact]
+    public void TICK203_ClienteSinEmail_NoRompeLaCreacionDelPedido()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 2, Nombre = "Bruno Díaz", Email = null });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 50m, Stock = 10, Activo = true });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 2,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // El pedido se crea igual: la falta de email es un aviso, no un 500.
+        pedido.Id.Should().BePositive();
+        db.Pedidos.Should().ContainSingle();
     }
 
     // ====================================================================
