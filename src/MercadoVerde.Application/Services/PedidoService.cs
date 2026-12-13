@@ -18,7 +18,7 @@ public class PedidoService
     {
         /// <summary>Cobro confirmado: aprobación con referencia de la pasarela.</summary>
         Cobrado,
-        /// <summary>La pasarela confirmó que no hubo cobro (rechazo explícito o error previo al envío).</summary>
+        /// <summary>La pasarela confirmó explícitamente que no hubo cobro (respuesta con Aprobado = false).</summary>
         Rechazado,
         /// <summary>No se sabe si hubo cobro: timeout, caída o aprobación sin referencia.</summary>
         Indeterminado
@@ -271,29 +271,19 @@ public class PedidoService
                 pedido.Id, pedido.Total, resultado.Referencia);
             return Conciliacion.Cobrado;
         }
-        catch (Exception ex) when (ConfirmaQueNoHuboCobro(ex))
-        {
-            _logger.LogWarning(ex,
-                "Pedido {PedidoId}: la pasarela rechazó la petición antes de enviarla ({Tipo}). Se marca Rechazado.",
-                pedido.Id, ex.GetType().Name);
-            return Conciliacion.Rechazado;
-        }
         catch (Exception ex)
         {
-            // Timeout, caída del proveedor o cualquier falla no clasificable: el resultado
-            // es indeterminado. Se deja Pendiente y se registra para conciliación manual.
+            // Ninguna excepción prueba por sí sola que no hubo cobro: puede haber
+            // ocurrido después de procesar la operación (timeout, respuesta ilegible,
+            // falla interna). El resultado es indeterminado: se deja Pendiente, se
+            // conserva la reserva y se registra para conciliación manual.
             _logger.LogError(ex,
-                "Pedido {PedidoId}: resultado de cobro indeterminado de {Total}. Queda Pendiente hasta verificar " +
-                "con la pasarela. No se reintenta automáticamente.",
-                pedido.Id, pedido.Total);
+                "Pedido {PedidoId}: resultado de cobro indeterminado de {Total} ({Motivo}). Queda Pendiente " +
+                "hasta verificar con la pasarela. No se reintenta automáticamente.",
+                pedido.Id, pedido.Total, ex.GetType().Name);
             return Conciliacion.Indeterminado;
         }
     }
-
-    // Solo los errores de validación local de la petición prueban que no hubo cobro.
-    // Cualquier otro error (timeout, red, respuesta ilegible) deja el resultado abierto.
-    private static bool ConfirmaQueNoHuboCobro(Exception ex) =>
-        ex is ArgumentException or FormatException or NotSupportedException;
 
     // Un cupón solo descuenta si existe, está activo y no alcanzó su fecha de expiración
     // (que está almacenada en UTC). Cualquier otro caso deja el descuento en cero.

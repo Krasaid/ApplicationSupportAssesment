@@ -144,13 +144,13 @@ termino=MOUSE            -> 200 [{"Id":3,...}]     (sigue sin distinguir mayúsc
 | Respuesta de la pasarela | Conciliación | Estado del pedido | Inventario |
 |---|---|---|---|
 | Aprobado con referencia | `Cobrado` | `Pagado` | Se descuenta |
-| `Aprobado = false` (con motivo) | `Rechazado` | `Rechazado` | No se toca (reserva liberada) |
+| `Aprobado = false` (con motivo) | `Rechazado` | `Rechazado` | Se devuelve la reserva |
 | `TimeoutException`, caída, error no clasificable | `Indeterminado` | `Pendiente` | No se toca (reserva retenida) |
+| Cualquier excepción del proveedor (`Format`, `Argument`, `NotSupported`, timeout…) | `Indeterminado` | `Pendiente` | No se toca (reserva retenida) |
 | Aprobado **sin** referencia | `Indeterminado` | `Pendiente` | No se toca |
 | Respuesta nula | `Indeterminado` | `Pendiente` | No se toca |
-| `ArgumentException`/`FormatException`/`NotSupportedException` | `Rechazado` | `Rechazado` | No se toca |
 
-- **Por qué es correcto:** el estado por omisión ante la duda es `Pendiente`, no `Pagado`, que es lo único seguro cuando no hay prueba de que el dinero entró; `Rechazado` solo se asigna cuando la pasarela lo afirma (rechazo explícito) o cuando el error ocurre antes de enviar la petición (validación local). No hay reintento automático: un reintento a ciegas sobre un resultado indeterminado puede cobrar dos veces. La aprobación sin referencia se trata como no confirmada porque no hay con qué conciliar contra el estado de cuenta.
+- **Por qué es correcto:** el estado por omisión ante la duda es `Pendiente`, no `Pagado`, que es lo único seguro cuando no hay prueba de que el dinero entró; `Rechazado` solo se asigna cuando la pasarela lo afirma con `Aprobado = false` (ver la corrección complementaria más abajo: una excepción nunca basta). No hay reintento automático: un reintento a ciegas sobre un resultado indeterminado puede cobrar dos veces. La aprobación sin referencia se trata como no confirmada porque no hay con qué conciliar contra el estado de cuenta.
 - **Observabilidad:** `PedidoService` recibe un `ILogger<PedidoService>` (opcional, `NullLogger` por defecto para no romper la construcción en pruebas). Cada resultado deja una línea con el id del pedido, el monto y la referencia: `Warning` para rechazo, `Error` para resultado indeterminado o aprobación sin referencia. Una falla ya no puede quedar invisible.
 - **Auditoría:** el pedido se guarda como `Pendiente` **antes** de cobrar (`_db.Pedidos.Add` + `SaveChanges`) y se actualiza después. Así un timeout deja un registro con id, monto y hora que se puede conciliar con la pasarela; antes, si el proceso moría o el comprobante fallaba, no quedaba nada.
 - **Prueba de regresión:** `FixesEsperadosTests.TICK205_CobroQueFalla_NoDejaPedidoPagado` (antes `Skip`), con una pasarela que lanza `TimeoutException`.
@@ -170,7 +170,117 @@ Pedido 2:  "cobro aprobado por 28.2500, referencia c4c743d2..."                 
 
 `dotnet test`: 4 correctas, 0 con error, 2 omitidas (TICK-202 y TICK-203, aún sin corregir).
 
-> Nota de TICK-201: el "se descuenta / no se toca" de esta tabla se lee ahora como **reserva**: el stock se reserva antes de cobrar y el rechazo lo devuelve. Las reglas de estado no cambian.
+> **Tabla vigente con el flujo de TICK-201** (el stock se *reserva* antes de cobrar). El resultado del cobro no cambia el estado, solo lo que ocurre con la reserva:
+>
+> | Resultado del cobro | Conciliación | Estado | Existencias |
+> |---|---|---|---|
+> | Aprobado con referencia | `Cobrado` | `Pagado` | Reserva consumida (queda descontada) |
+> | `Aprobado = false` | `Rechazado` | `Rechazado` | Reserva devuelta (se suman las unidades una sola vez) |
+> | Cualquier excepción, respuesta nula o aprobación sin referencia | `Indeterminado` | `Pendiente` | Reserva retenida hasta conciliar |
+> | Conflicto de stock al reservar | — | No se crea pedido | Sin cambios; la API responde 409 |
+
+### TICK-205 (complementario) — una excepción ya no basta para rechazar
+
+> **Verificación de esta sesión** (2026-12-12, sobre `aeee5d5`). No hay evidencia de
+> producción de este caso: el defecto salió de revisar el código, y el log histórico no
+> distingue qué excepción lanzó el proveedor.
+
+**Síntoma (riesgo confirmado):** un pedido realmente cobrado podía quedar `Rechazado`, con el
+dinero capturado en la pasarela y la reserva de inventario devuelta al catálogo. El cliente
+recibiría un "rechazado" por un cobro aprobado y el producto se vendería dos veces.
+
+**Causa raíz.** El `catch` se partía en dos por el **tipo** de la excepción:
+
+```csharp
+catch (Exception ex) when (ConfirmaQueNoHuboCobro(ex))   // Argument, Format, NotSupported
+    => Conciliacion.Rechazado;
+catch (Exception ex) => Conciliacion.Indeterminado;
+```
+
+`IPasarelaPagoService.Cobrar` es un puerto síncrono sin contrato documentado sobre cuándo
+puede lanzar cada excepción (`Abstractions/IPasarelaPagoService.cs:4-7`). Un `FormatException`
+al parsear la respuesta del proveedor, o un `ArgumentException` de una capa interna, ocurren
+**después** de haber enviado la petición: el dinero puede estar cobrado. Suponer "no se envió"
+por el tipo de excepción es exactamente la inferencia que el ticket prohíbe.
+
+**Antes → después** (`PedidoService.cs:275-290`):
+
+```csharp
+catch (Exception ex)
+{
+    _logger.LogError(ex,
+        "Pedido {PedidoId}: resultado de cobro indeterminado de {Total} ({Motivo}). Queda Pendiente ...",
+        pedido.Id, pedido.Total, ex.GetType().Name);
+    return Conciliacion.Indeterminado;
+}
+```
+
+Desaparece `ConfirmaQueNoHuboCobro`, desaparece el `catch` por tipo y `Rechazado` queda
+reservado a la **respuesta explícita** de la pasarela (`Aprobado = false`). La clasificación
+dejó de depender de la implementación del proveedor: el puerto puede lanzar lo que quiera y el
+sistema siempre elige el estado seguro.
+
+**Reglas vigentes tras la corrección:**
+
+| Respuesta de la pasarela | Estado | Inventario |
+|---|---|---|
+| Aprobado con referencia válida | `Pagado` | Reserva consumida |
+| `Aprobado = false` | `Rechazado` | Reserva devuelta (una sola vez) |
+| `TimeoutException` | `Pendiente` | Reserva retenida |
+| Error al interpretar la respuesta (`FormatException`, etc.) | `Pendiente` | Reserva retenida |
+| Respuesta nula | `Pendiente` | Reserva retenida |
+| Aprobado sin referencia | `Pendiente` | Reserva retenida |
+| Excepción de resultado desconocido | `Pendiente` | Reserva retenida |
+
+Se mantiene una **única** llamada a la pasarela: no se reintenta nada.
+
+**Por qué es correcto:** ante la duda, el único movimiento irreversible —devolver stock— se
+evita; el pedido queda `Pendiente` con su reserva y una línea de log, y la conciliación manual
+decide. La reserva solo se libera cuando la pasarela afirma el rechazo, que es el único caso
+en el que hay certeza de que no hubo cobro.
+
+**Observabilidad:** la línea de `Error` incluye id del pedido, importe y el nombre del tipo de
+excepción (`{Motivo}`), más el stack por `ILogger`. No se registran números de tarjeta ni datos
+del cliente: `Cobrar` solo recibe el monto y una descripción construida con el id del cliente.
+
+**Pruebas de regresión** (`FixesEsperadosTests.cs`, nuevas; verifican estado persistido,
+existencias finales y una única llamada en cada caso):
+
+| Prueba | Caso | Antes del fix |
+|---|---|---|
+| `TICK205_ExcepcionDeResultadoDesconocido_DejaPendienteYConservaReserva` | `FormatException`, `ArgumentException`, `NotSupportedException`, `TimeoutException`, `InvalidOperationException` | **fallaba** en las tres primeras (`Rechazado` + stock devuelto) |
+| `TICK205_RespuestaNula_QuedaPendienteYConservaReserva` | retorno `null` | pasaba |
+| `TICK205_AprobacionSinReferencia_QuedaPendienteYConservaReserva` | `Aprobado = true`, referencia en blanco | pasaba |
+| `TICK205_RechazoExplicito_QuedaRechazadoYLiberaReserva` | `Aprobado = false` | pasaba |
+| `TICK205_AprobacionConReferencia_QuedaPagadoYConsumeReserva` | referencia válida | pasaba |
+| `TICK205_CobroQueFalla_NoDejaPedidoPagado` (existente) | timeout | pasaba |
+
+**Resultados reales de esta sesión:**
+
+```
+Antes del fix: dotnet test -> Con error: 3, Superado: 24, Omitido: 0 (27 unitarias)
+Después:       dotnet build -> 0 Advertencia(s), 0 Errores
+               dotnet test  -> 27 superadas, 0 errores, 0 omitidas (UnitTests)
+                               1 superada, 0 errores (IntegrationTests)
+```
+
+No se pudo repetir la comprobación contra PostgreSQL en esta sesión: el caso se reproduce
+completamente con las pasarelas de prueba (el estado persistido se lee del contexto que acaba
+de hacer `SaveChanges`), y el comportamiento de base de datos no cambia —no hay esquema nuevo
+ni consulta nueva—.
+
+**Riesgos pendientes declarados:**
+
+- Se pierde la única vía que "limpiaba" rápido un pedido por un error de validación del
+  proveedor: ahora todo eso queda `Pendiente` y necesita conciliación manual. Es deliberado
+  (requisito 5) y es el precio de no liberar stock sin certeza.
+- Sin conciliación automática, un pedido `Pendiente` retiene su reserva indefinidamente. Hace
+  falta un proceso que consulte la pasarela por antigüedad (fuera de este commit).
+- `Pedido.ReferenciaPago` sigue sin existir: la referencia de un cobro aprobado solo vive en el
+  log, así que conciliar un `Pendiente` exige buscar en los logs del proveedor.
+- El contrato `IPasarelaPagoService` no documenta el significado de sus excepciones; la
+  corrección lo hace irrelevante en el flujo de pedidos, pero convendría anotarlo cuando se
+  añada la conciliación.
 
 ### TICK-201 — dos clientes comprando la última unidad
 

@@ -193,6 +193,79 @@ public class FixesEsperadosTests
     }
 
     // ====================================================================
+    // TICK-205 (complementario) — Un resultado indeterminado nunca libera la reserva
+    // ====================================================================
+    [Theory]
+    [InlineData("FormatException")]
+    [InlineData("ArgumentException")]
+    [InlineData("NotSupportedException")]
+    [InlineData("TimeoutException")]
+    [InlineData("InvalidOperationException")]
+    public void TICK205_ExcepcionDeResultadoDesconocido_DejaPendienteYConservaReserva(string tipo)
+    {
+        Exception excepcion = tipo switch
+        {
+            "FormatException" => new FormatException("Respuesta ilegible (simulada)."),
+            "ArgumentException" => new ArgumentException("Origen desconocido (simulado)."),
+            "NotSupportedException" => new NotSupportedException("No soportado (simulado)."),
+            "TimeoutException" => new TimeoutException("Proveedor sin respuesta (simulado)."),
+            _ => new InvalidOperationException("Falla desconocida (simulada).")
+        };
+
+        // Una excepción no prueba por sí sola que el proveedor no haya cobrado: el
+        // pedido debe quedar Pendiente y la reserva intacta, con una sola llamada.
+        VerificarConciliacion(new PasarelaGuionada(() => throw excepcion),
+            EstadoPedido.Pendiente, stockEsperado: 9);
+    }
+
+    [Fact]
+    public void TICK205_RespuestaNula_QuedaPendienteYConservaReserva()
+        => VerificarConciliacion(new PasarelaGuionada(() => null!),
+            EstadoPedido.Pendiente, stockEsperado: 9);
+
+    [Fact]
+    public void TICK205_AprobacionSinReferencia_QuedaPendienteYConservaReserva()
+        => VerificarConciliacion(
+            new PasarelaGuionada(() => new ResultadoCobro { Aprobado = true, Referencia = "  " }),
+            EstadoPedido.Pendiente, stockEsperado: 9);
+
+    [Fact]
+    public void TICK205_RechazoExplicito_QuedaRechazadoYLiberaReserva()
+        => VerificarConciliacion(
+            new PasarelaGuionada(() => new ResultadoCobro { Aprobado = false, MotivoRechazo = "Fondos" }),
+            EstadoPedido.Rechazado, stockEsperado: 10);
+
+    [Fact]
+    public void TICK205_AprobacionConReferencia_QuedaPagadoYConsumeReserva()
+        => VerificarConciliacion(
+            new PasarelaGuionada(() => new ResultadoCobro { Aprobado = true, Referencia = "REF-OK" }),
+            EstadoPedido.Pagado, stockEsperado: 9);
+
+    /// <summary>
+    /// Crea un pedido de una unidad (stock inicial 10) contra la pasarela indicada y
+    /// verifica estado persistido, existencias finales y una única llamada al proveedor.
+    /// </summary>
+    private static void VerificarConciliacion(IPasarelaPagoService pasarela,
+        EstadoPedido estadoEsperado, int stockEsperado)
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 50m, Stock = 10, Activo = true });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, pasarela).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Estado.Should().Be(estadoEsperado);
+        db.Pedidos.Single().Estado.Should().Be(estadoEsperado);
+        db.Productos.Single().Stock.Should().Be(stockEsperado);
+        ((PasarelaGuionada)pasarela).Llamadas.Should().Be(1);
+    }
+
+    // ====================================================================
     // TICK-206 — El buscador no debe ser vulnerable a inyección SQL
     // (usa SQLite real en memoria porque el repo usa FromSqlRaw)
     // ====================================================================
@@ -510,6 +583,22 @@ public class FixesEsperadosTests
         {
             Montos.Add(monto);
             return new() { Aprobado = true, Referencia = "TEST-REG" };
+        }
+    }
+
+    /// <summary>Pasarela con guion: devuelve o lanza lo que indique el caso, y cuenta llamadas.</summary>
+    private sealed class PasarelaGuionada : IPasarelaPagoService
+    {
+        private readonly Func<ResultadoCobro> _respuesta;
+
+        public PasarelaGuionada(Func<ResultadoCobro> respuesta) => _respuesta = respuesta;
+
+        public int Llamadas { get; private set; }
+
+        public ResultadoCobro Cobrar(decimal monto, string descripcion)
+        {
+            Llamadas++;
+            return _respuesta();
         }
     }
 }
