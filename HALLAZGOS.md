@@ -262,3 +262,142 @@ Las cuatro primeras pruebas nuevas se ejecutaron **antes** del cambio: 4 con err
 **Posible regresión declarada:** los cupones que vencen **exactamente** ahora pasan a considerarse vencidos (antes `>=` los aceptaba en ese instante). Si negocio quiere incluir el segundo de cierre, basta cambiar `<=` por `<` en `CalcularDescuento`. Un cupón inexistente sigue sin avisar al cliente (sin descuento y pedido normal).
 
 **Pendiente en este ticket:** no se toca el límite de descuento de $15 (Parte 4, commit aparte). La sección D6 de la Parte 2 ya documenta que `TICK-202` comparte archivo con este defecto.
+
+### TICK-202 — el impuesto se calculaba sobre el subtotal sin descuento
+
+> **Evidencia histórica** (log de producción del 02/06/2026) frente a **verificación de esta sesión**
+> (2026-12-12, commit sobre `94e91ff`). Cada bloque indica de dónde sale.
+
+**Síntoma (lo que ve Finanzas):** en un pedido con cupón válido el impuesto sale más caro y el
+total no coincide con su hoja de cálculo.
+
+**Evidencia histórica.** El único cobro con importe en el log es:
+
+```
+2026-06-02 09:14:21.961 INFO  [PasarelaPagoService] Cobro aprobado ref=8f1c... monto=56.39
+```
+
+`56.39 = 49.90 × 1.13` (redondeado), es decir el importe corresponde a gravar el precio de
+lista sin restar el cupón. El caso de aceptación del ticket, con el mismo subtotal y
+`BIENVENIDA10`, debe dar **50.75**. Se trata de una lectura del importe, no de una traza del
+cálculo: el log no registra subtotal ni descuento (ver "observabilidad" al final).
+
+**Causa raíz (código antes del cambio, `PedidoService.cs`):**
+
+```csharp
+decimal impuesto = subtotal * TasaImpuesto;          // ← grava el precio de lista
+decimal total = subtotal - descuento + impuesto;     // ← se descuenta, pero el IVA ya está inflado
+```
+
+Dos defectos en esas dos líneas:
+
+1. **Base imponible equivocada.** El IVA se calculaba sobre el subtotal, no sobre
+   `subtotal - descuento`. Con 49.90 y 10 % daba `impuesto = 6.49` en vez de `5.84` y
+   `total = 51.40` en vez de `50.75`: 65 centavos de más por pedido.
+2. **Sin criterio de redondeo.** `subtotal * 0.13m` produce fracciones de centavo
+   (`49.90 × 0.13 = 6.487`). El valor viajaba así al pedido, al comprobante y a la pasarela;
+   quién redondeaba —y con qué regla— quedaba al azar de cada consumidor. Ese es también el
+   origen del desfase entre el total guardado y el importe mostrado en el panel (la
+   duplicación de la Parte 2, D6).
+
+**Antes → después** (`src/MercadoVerde.Application/Services/PedidoService.cs:88-97`):
+
+```csharp
+descuento = RedondearMoneda(CalcularDescuento(cupon, subtotal, DateTime.UtcNow));
+decimal baseImponible = subtotal - descuento;                 // base = lo que paga el cliente
+decimal impuesto = RedondearMoneda(baseImponible * TasaImpuesto);
+decimal total = baseImponible + impuesto;
+```
+
+con la convención monetaria en un solo lugar (`PedidoService.cs:312`):
+
+```csharp
+private static decimal RedondearMoneda(decimal monto) =>
+    Math.Round(monto, DecimalesMoneda /* 2 */, MidpointRounding.AwayFromZero);
+```
+
+Nada más cambia de contrato: `CrearPedidoDto`, `Pedido` y las columnas siguen iguales.
+
+**Por qué es correcto:**
+
+- La base imponible es lo que el cliente efectivamente paga por la mercadería; gravar el
+  precio de lista cobra IVA sobre dinero que nunca se recibió.
+- Se redondea **una vez por importe y en el momento de calcularlo** (descuento, impuesto), así
+  que `subtotal − descuento + impuesto = total` es exacto al centavo y no hay residuos que
+  reaparezcan al sumar líneas o al comparar con la pasarela.
+- `AwayFromZero` es la regla de facturación en pesos (la mitad del centavo se aleja de cero):
+  `12.50 × 0.13 = 1.625 → 1.63`, no `1.62` como haría el redondeo bancario. Es determinista y
+  no depende de la cultura del hilo, a diferencia de `Math.Round(x, 2)` sin `MidpointRounding`.
+- El total se calcula **antes** de guardar y de cobrar, y `CobrarYConciliar` usa
+  `pedido.Total`: lo persistido y lo enviado a la pasarela son el mismo valor, no dos cálculos.
+- La vigencia del cupón sigue comparándose contra `DateTime.UtcNow` (TICK-203 intacto).
+
+**Caso de aceptación** — subtotal 49.90, `BIENVENIDA10` (10 %):
+
+| Concepto | Valor |
+|---|---|
+| Subtotal | 49.90 |
+| Descuento | 4.99 |
+| Base imponible | 44.91 |
+| Impuesto 13 % (5.8383 → 5.84) | 5.84 |
+| **Total** | **50.75** |
+
+**Pruebas** (`FixesEsperadosTests.cs`, todas nuevas salvo la primera):
+
+- `TICK202_Impuesto_SeCalculaSobreSubtotalConDescuento` — la prueba omitida del ticket,
+  reactivada sin tocar sus expectativas. **Ejecutada antes del cambio: falló**
+  (`Expected 11.70, found 13.00`); con el cambio pasa.
+- `TICK202_CasoAceptacion_49_90_ConBIENVENIDA10` — la tabla de arriba, más la identidad
+  `subtotal − descuento + impuesto = total`.
+- `TICK202_PedidoSinCupon_ImpuestoSeCalculaSobreSubtotalCompleto` — 33.33 → 4.33 → 37.66
+  (sin cupón el resultado no cambia de valor, pero fija el redondeo).
+- `TICK202_CuponVencido_ImpuestoSeCalculaSobreSubtotalSinDescuento` — 20.00 → 2.60 → 22.60.
+- `TICK202_RedondeoMitadDeCentavo_SeAlejaDeCero` — 12.50 × 0.13 = 1.625 → 1.63 (falla si
+  alguien cambia a redondeo bancario).
+- `TICK202_DescuentoConFraccionDeCentavo_SeRedondeaAntesDeCalcularImpuesto` — 12.34 con 10 %:
+  descuento 1.23, impuesto 1.44, total 12.55.
+- `TICK202_ImporteEnviadoAPasarela_CoincideConTotalPersistido` — una pasarela de prueba
+  registra el monto: debe recibir 50.75 y ser el mismo `Total` guardado en la base.
+
+**Resultados reales de esta sesión** (`dotnet build` + `dotnet test`, 2026-12-12):
+
+```
+Antes del fix:  Con error: 1, Superado: 11, Omitido: 0   (la prueba TICK-202 reactivada)
+Después:        Con error: 0, Superado: 18, Omitido: 0   (MercadoVerde.Application.UnitTests)
+                Con error: 0, Superado:  1, Omitido: 0   (MercadoVerde.WebApi.IntegrationTests)
+Compilación correcta. 0 Advertencia(s), 0 Errores
+```
+
+Comprobación adicional contra PostgreSQL en base aislada `mercadoverde_tick202` (sembrada
+desde cero, API en `127.0.0.1:5099`, detenida al terminar):
+
+```
+BIENVENIDA10, subtotal 49.90   -> Subtotal 49.90 | Descuento 4.99 | Impuesto 5.84 | Total 50.75
+sin cupón,    subtotal 25.00   -> Subtotal 25.00 | Descuento 0    | Impuesto 3.25 | Total 28.25
+EXPIRADO,     subtotal 31.00   -> Subtotal 31.00 | Descuento 0    | Impuesto 4.03 | Total 35.03
+```
+
+y el log de la pasarela confirma el importe cobrado, idéntico al total:
+
+```
+Pedido 1: resultado de cobro indeterminado de 50.75 ...   (timeout simulado de la pasarela, TICK-205)
+Pedido 2: cobro aprobado por 28.25, referencia 69d98fe9...
+Pedido 3: cobro aprobado por 35.03, referencia 53cd4771...
+```
+
+**Posibles regresiones declaradas:**
+
+- Los totales de pedidos con cupón **bajan** (es el objetivo) y cualquier reporte histórico que
+  se haya comparado contra `subtotal × 1.13` ya no cuadrará con ese atajo.
+- `Impuesto` y `Total` pasan a tener siempre 2 decimales. Un consumidor que esperara más
+  precisión (no hay ninguno en el repo) vería el cambio.
+- El redondeo se aplica al descuento: un cupón porcentual puede valer 1 centavo menos de lo que
+  daría el cálculo exacto (`12.34 × 10 % = 1.234 → 1.23`). Es lo que la factura puede expresar.
+- Si en el futuro alguien calcula el impuesto a partir de `pedido.Subtotal` en otro punto, el
+  error vuelve; la regla debe seguir viviendo solo en `CrearPedido`.
+
+**Pendiente (fuera de este commit):** el panel recalcula el resumen con `subtotal × 0.13 −
+descuento` (`frontend/lib/money.ts`), así que **seguirá mostrando un total distinto al de la API**
+hasta corregir TICK-302. El límite de descuento de $15 sigue sin implementarse (Parte 4). El log
+no registra subtotal/descuento/base al cobrar: se propone una línea de `LogInformation` con esos
+importes para que un descuadre futuro sea visible sin consultar la base.

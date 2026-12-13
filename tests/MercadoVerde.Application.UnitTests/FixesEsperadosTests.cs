@@ -33,7 +33,7 @@ public class FixesEsperadosTests
     // ====================================================================
     // TICK-202 — El impuesto debe calcularse sobre (subtotal - descuento)
     // ====================================================================
-    [Fact(Skip = "Esperando fix de TICK-202: el impuesto debe gravarse sobre (subtotal - descuento), no sobre el subtotal.")]
+    [Fact]
     public void TICK202_Impuesto_SeCalculaSobreSubtotalConDescuento()
     {
         using var db = NuevaBdEnMemoria();
@@ -322,6 +322,155 @@ public class FixesEsperadosTests
         pasarela.Llamadas.Should().Be(0);
     }
 
+    // ====================================================================
+    // TICK-202 — Consistencia monetaria: redondeo al centavo e importe cobrado
+    // ====================================================================
+    [Fact]
+    public void TICK202_CasoAceptacion_49_90_ConBIENVENIDA10()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 49.90m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+        });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 49.90 · descuento 4.99 · base 44.91 · impuesto 44.91*0.13 = 5.8383 → 5.84 · total 50.75
+        pedido.Subtotal.Should().Be(49.90m);
+        pedido.Descuento.Should().Be(4.99m);
+        pedido.Impuesto.Should().Be(5.84m);
+        pedido.Total.Should().Be(50.75m);
+
+        // Los tres importes cuadran entre sí al centavo, sin residuo oculto.
+        (pedido.Subtotal - pedido.Descuento + pedido.Impuesto).Should().Be(pedido.Total);
+    }
+
+    [Fact]
+    public void TICK202_PedidoSinCupon_ImpuestoSeCalculaSobreSubtotalCompleto()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 33.33m, Stock = 10, Activo = true });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 33.33*0.13 = 4.3329 → 4.33
+        pedido.Descuento.Should().Be(0m);
+        pedido.Impuesto.Should().Be(4.33m);
+        pedido.Total.Should().Be(37.66m);
+    }
+
+    [Fact]
+    public void TICK202_CuponVencido_ImpuestoSeCalculaSobreSubtotalSinDescuento()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 20m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "VENCIDO", PorcentajeDescuento = 50m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddMinutes(-1), Activo = true
+        });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "VENCIDO",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(0m);
+        pedido.Impuesto.Should().Be(2.60m);
+        pedido.Total.Should().Be(22.60m);
+    }
+
+    [Fact]
+    public void TICK202_RedondeoMitadDeCentavo_SeAlejaDeCero()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 12.50m, Stock = 10, Activo = true });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 12.50*0.13 = 1.625: con redondeo bancario daría 1.62; la convención del
+        // proyecto aleja la mitad de cero → 1.63.
+        pedido.Impuesto.Should().Be(1.63m);
+        pedido.Total.Should().Be(14.13m);
+    }
+
+    [Fact]
+    public void TICK202_DescuentoConFraccionDeCentavo_SeRedondeaAntesDeCalcularImpuesto()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 12.34m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "DIEZ", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+        });
+        db.SaveChanges();
+
+        var pedido = NuevoServicio(db, new PasarelaAprueba()).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "DIEZ",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 12.34*0.10 = 1.234 → 1.23 · base 11.11 · 11.11*0.13 = 1.4443 → 1.44 · total 12.55
+        pedido.Descuento.Should().Be(1.23m);
+        pedido.Impuesto.Should().Be(1.44m);
+        pedido.Total.Should().Be(12.55m);
+    }
+
+    [Fact]
+    public void TICK202_ImporteEnviadoAPasarela_CoincideConTotalPersistido()
+    {
+        using var db = NuevaBdEnMemoria();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = 49.90m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+        });
+        db.SaveChanges();
+
+        var pasarela = new PasarelaQueRegistra();
+        var pedido = NuevoServicio(db, pasarela).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pasarela.Montos.Should().ContainSingle().Which.Should().Be(50.75m);
+        db.Pedidos.Single().Total.Should().Be(pasarela.Montos.Single());
+    }
+
     // ---------- pasarelas de prueba ----------
 
     private sealed class PasarelaAprueba : IPasarelaPagoService
@@ -350,6 +499,17 @@ public class FixesEsperadosTests
         {
             Llamadas++;
             return new() { Aprobado = true, Referencia = $"TEST-{Llamadas}" };
+        }
+    }
+
+    private sealed class PasarelaQueRegistra : IPasarelaPagoService
+    {
+        public List<decimal> Montos { get; } = new();
+
+        public ResultadoCobro Cobrar(decimal monto, string descripcion)
+        {
+            Montos.Add(monto);
+            return new() { Aprobado = true, Referencia = "TEST-REG" };
         }
     }
 }

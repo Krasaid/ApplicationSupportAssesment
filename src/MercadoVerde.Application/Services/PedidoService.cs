@@ -11,6 +11,7 @@ namespace MercadoVerde.Application.Services;
 public class PedidoService
 {
     private const decimal TasaImpuesto = 0.13m; // IVA 13%
+    private const int DecimalesMoneda = 2;      // el dinero se persiste y se cobra al centavo
 
     /// <summary>Cómo se concilia la respuesta de la pasarela con el pedido.</summary>
     private enum Conciliacion
@@ -84,12 +85,16 @@ public class PedidoService
         {
             var codigo = dto.CodigoCupon.Trim();
             var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == codigo);
-            descuento = CalcularDescuento(cupon, subtotal, DateTime.UtcNow);
+            descuento = RedondearMoneda(CalcularDescuento(cupon, subtotal, DateTime.UtcNow));
         }
 
-        // 3) Calcular impuesto y total
-        decimal impuesto = subtotal * TasaImpuesto;
-        decimal total = subtotal - descuento + impuesto;
+        // 3) Base imponible = subtotal - descuento. El IVA grava lo que el cliente paga
+        //    por la mercadería, no el precio de lista: se calcula sobre la base. Cada
+        //    importe se redondea una sola vez al centavo para que subtotal - descuento +
+        //    impuesto = total exacto, y ese total es el mismo que se persiste y se cobra.
+        decimal baseImponible = subtotal - descuento;
+        decimal impuesto = RedondearMoneda(baseImponible * TasaImpuesto);
+        decimal total = baseImponible + impuesto;
 
         pedido.Subtotal = subtotal;
         pedido.Descuento = descuento;
@@ -299,6 +304,13 @@ public class PedidoService
 
         return subtotal * (cupon.PorcentajeDescuento / 100m);
     }
+
+    // Convención monetaria del proyecto: decimal de 2 posiciones, redondeo AwayFromZero
+    // (la mitad del centavo se aleja de cero, como en la facturación en pesos). Se aplica
+    // a cada importe al momento de calcularlo y nunca después, para que lo guardado, lo
+    // sumado en el comprobante y lo enviado a la pasarela sean el mismo número.
+    private static decimal RedondearMoneda(decimal monto) =>
+        Math.Round(monto, DecimalesMoneda, MidpointRounding.AwayFromZero);
 
     // Envía el comprobante por correo. El email del cliente puede no estar registrado.
     public string GenerarLineaComprobante(Pedido pedido)
