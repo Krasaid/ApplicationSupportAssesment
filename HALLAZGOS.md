@@ -2,7 +2,7 @@
 
 **MercadoVerde · Resumen.** Se priorizaron 12 incidentes. Se corrigieron los seis del backend (TICK-201 a TICK-206) y se limitó el descuento a **$15 por pedido**. Del panel se corrigieron el envío duplicado de pedidos (TICK-303) y el manejo de errores HTTP y estados de pago (TICK-305). Siguen pendientes TICK-301, TICK-302, TICK-304 y TICK-306, y la conciliación automática de pagos inciertos.
 
-La última ejecución registrada superó **48 pruebas unitarias y 1 de integración**. Con 5 000 pedidos, el reporte pasó de 10 001 consultas a una. La medición local también refleja que ahora solo se incluyen ventas pagadas.
+Con la validación de pedidos de TICK-309 se superaron **59 pruebas unitarias y 10 de integración**. Con 5 000 pedidos, el reporte pasó de 10 001 consultas a una. La medición local también refleja que ahora solo se incluyen ventas pagadas.
 
 ## Parte 0 — Cómo funcionaba el sistema
 
@@ -211,6 +211,18 @@ El 30 % de los pedidos de prueba estaba pendiente, rechazado o cancelado. Exclui
 - **Pruebas en navegador con API simulada.** Se comprobaron los cuatro estados, errores 400, 409 y 500, desconexión, HTML y pedidos incompletos. En buscador y reporte se distinguieron listas vacías de fallos y se verificó la recuperación. El primer intento del 400 perdió el cupón al recargar la página antes de la hidratación. Con el formulario listo, la alerta muestra el detalle del servidor y permite corregir el pedido.
 - **Riesgo.** Un 409 puede ocurrir al reservar o al guardar el resultado del cobro. Ante un conflicto o una respuesta perdida, Soporte debe verificar el pedido antes de reenviarlo. El panel no reintenta cobros automáticamente.
 
+#### TICK-309 · B02 y B03 — Cantidades inválidas y pedidos vacíos
+
+- **Síntoma.** La auditoría encontró un pedido sin productos marcado como pagado por $0.00. El panel permitía borrar todas las líneas y truncaba fracciones con `parseInt`.
+- **Causa.** La API aceptaba la lista vacía y agrupaba cantidades antes de validarlas. Una negativa podía compensar otra positiva y la suma de productos repetidos podía desbordar `int`.
+- **Panel.** El [formulario](frontend/components/crear-pedido-form.tsx) conserva la última línea, permite borrar la cantidad al editar y muestra el error junto al campo. Solo habilita el envío con cantidades enteras positivas dentro del límite por producto.
+- **API.** [PedidoService](src/MercadoVerde.Application/Services/PedidoService.cs) valida cada línea antes de sumar en `long` y calcular importes. Las entradas inválidas y sumas superiores a 2 147 483 647 devuelven 400. La falta de stock mantiene el 409.
+- **Regresión.** Antes del cambio fallaron 10 de 20 casos nuevos. Después pasaron los 20 y las 49 pruebas anteriores. Se verificaron pedidos válidos con líneas distintas y repetidas, un solo cobro y el inventario final.
+- **Sin efectos secundarios.** Las pruebas unitarias con pasarela simulada verificaron cero llamadas, pedidos, cambios de inventario y avisos de comprobante para un cliente sin correo. Las pruebas HTTP con SQLite incluyeron cantidades fraccionarias.
+- **Chromium con API simulada.** Cero, negativos, fracciones, valores vacíos y excesivos produjeron cero envíos. Tras corregir la cantidad, dos Enter y un clic durante el cobro generaron un solo `POST`. Se conservaron los avisos de error y estados de pago.
+- **PostgreSQL 16 aislado.** La API devolvió 11 respuestas 400 y una 409. La base terminó sin pedidos ni líneas y con las mismas existencias iniciales (5, 3, 10 y 2).
+- **Posibles regresiones.** Los clientes que enviaban pedidos vacíos o cantidades negativas deben corregirlos. La validación local no garantiza disponibilidad al reservar.
+
 ## Parte 4 — Tope de $15 por pedido · `c37060c`
 
 **Regla.** Cada pedido nuevo admite hasta $15.00 de descuento por cupón, cualquiera que sea el porcentaje o el número de líneas. En un monitor de $180 al 10 %, antes se descontaban $18.00, el IVA era $21.06 y el total $183.06. Ahora se descuentan **$15.00**, el IVA es $21.45 y el total **$186.45**.
@@ -263,5 +275,6 @@ En PostgreSQL, el pedido 23 quedó `Pagado` con $15.00 de descuento y $186.45 de
 | TICK-205 complementario | 3 fallos y 24 superadas | 27 unitarias y 1 de integración superadas |
 | TICK-204 | 27 unitarias y 1 de integración | 36 unitarias y 1 de integración superadas |
 | Tope de $15 | Fallaron los casos que exigían limitar el descuento y avisar | **48 unitarias y 1 de integración superadas** |
+| TICK-309 | 5 fallos unitarios y 5 de integración en las pruebas nuevas | **59 unitarias y 10 de integración superadas** |
 
-La última ejecución registrada de `dotnet build` terminó sin advertencias ni errores. `dotnet test --no-build` terminó sin fallos ni omisiones.
+La última ejecución de `dotnet build MercadoVerde.sln` terminó sin advertencias ni errores. `dotnet test MercadoVerde.sln` terminó sin fallos ni omisiones.

@@ -399,6 +399,71 @@ public class FixesEsperadosTests
         pasarela.Llamadas.Should().Be(0);
     }
 
+    // TICK-309 — Validar el pedido completo antes de reservar o cobrar.
+    [Theory]
+    [InlineData("null", typeof(InvalidOperationException))]
+    [InlineData("[]", typeof(InvalidOperationException))]
+    [InlineData("[null]", typeof(InvalidOperationException))]
+    [InlineData("""[{"ProductoId":0,"Cantidad":1}]""", typeof(InvalidOperationException))]
+    [InlineData("""[{"ProductoId":1,"Cantidad":0}]""", typeof(ArgumentOutOfRangeException))]
+    [InlineData("""[{"ProductoId":1,"Cantidad":-1}]""", typeof(ArgumentOutOfRangeException))]
+    [InlineData("""[{"ProductoId":1,"Cantidad":3},{"ProductoId":1,"Cantidad":-1}]""", typeof(ArgumentOutOfRangeException))]
+    [InlineData("""[{"ProductoId":1,"Cantidad":3},{"ProductoId":1,"Cantidad":3}]""", typeof(ConflictoInventarioException))]
+    [InlineData("""[{"ProductoId":1,"Cantidad":2147483647},{"ProductoId":1,"Cantidad":1}]""", typeof(ArgumentOutOfRangeException))]
+    public void TICK309_LineasRechazadas_NoDejanEfectos(string lineas, Type errorEsperado)
+    {
+        using var db = NuevaBdEnMemoria();
+        SeedData.Inicializar(db);
+        var pasarela = new PasarelaContable();
+        var logger = new LoggerDePrueba();
+        var servicio = new PedidoService(db, new InventarioService(db), pasarela, logger);
+        var dto = new CrearPedidoDto
+        {
+            ClienteId = 2, // Sin email: generar un comprobante dejaría una advertencia.
+            Lineas = JsonSerializer.Deserialize<List<LineaPedidoDto>>(lineas)!
+        };
+
+        var error = Record.Exception(() => servicio.CrearPedido(dto));
+
+        error.Should().BeOfType(errorEsperado);
+        pasarela.Llamadas.Should().Be(0);
+        logger.Entradas.Should().NotContain(e => e.Mensaje.Contains("comprobante"));
+        db.ChangeTracker.HasChanges().Should().BeFalse();
+        db.ChangeTracker.Clear();
+        db.Pedidos.Should().BeEmpty();
+        db.LineasPedido.Should().BeEmpty();
+        db.Productos.OrderBy(p => p.Id).Select(p => p.Stock).Should().Equal(5, 3, 10, 2);
+    }
+
+    [Theory]
+    [InlineData(1, 2, 10, 75)]
+    [InlineData(3, 3, 9, 65.50)]
+    public void TICK309_PedidoValido_ConservaLineasYRealizaUnCobro(
+        int segundoProducto, int stockPrimero, int stockTercero, decimal subtotal)
+    {
+        using var db = NuevaBdEnMemoria();
+        SeedData.Inicializar(db);
+        var pasarela = new PasarelaQueRegistra();
+        var pedido = NuevoServicio(db, pasarela).CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas =
+            {
+                new LineaPedidoDto { ProductoId = 1, Cantidad = 2 },
+                new LineaPedidoDto { ProductoId = segundoProducto, Cantidad = 1 }
+            }
+        });
+
+        db.ChangeTracker.Clear();
+        var guardado = db.Pedidos.Include(p => p.Lineas).Single();
+        guardado.Id.Should().Be(pedido.Id);
+        guardado.Estado.Should().Be(EstadoPedido.Pagado);
+        guardado.Lineas.Should().HaveCount(2);
+        guardado.Subtotal.Should().Be(subtotal);
+        pasarela.Montos.Should().Equal(guardado.Total);
+        db.Productos.OrderBy(p => p.Id).Select(p => p.Stock).Should().Equal(stockPrimero, 3, stockTercero, 2);
+    }
+
     // ====================================================================
     // TICK-202 — Consistencia monetaria: redondeo al centavo e importe cobrado
     // ====================================================================

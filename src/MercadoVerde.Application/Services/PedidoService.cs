@@ -56,6 +56,7 @@ public class PedidoService
 
     public Pedido CrearPedido(CrearPedidoDto dto)
     {
+        var cantidadesPorProducto = ValidarLineas(dto.Lineas);
         var cliente = _db.Clientes.FirstOrDefault(c => c.Id == dto.ClienteId);
         if (cliente == null)
             throw new InvalidOperationException("Cliente no encontrado.");
@@ -71,19 +72,17 @@ public class PedidoService
         // 1) Construir líneas y subtotal. Los productos se leen una sola vez y quedan
         //    rastreados por este mismo contexto: la reserva de inventario y el pedido se
         //    guardan juntos en el mismo SaveChanges.
-        decimal subtotal = 0m;
         var productosPorId = new Dictionary<int, Producto>();
+        foreach (var id in cantidadesPorProducto.Keys)
+        {
+            productosPorId[id] = _db.Productos.FirstOrDefault(p => p.Id == id)
+                ?? throw new InvalidOperationException($"Producto {id} no existe.");
+        }
+
+        decimal subtotal = 0m;
         foreach (var l in dto.Lineas)
         {
-            if (!productosPorId.TryGetValue(l.ProductoId, out var producto))
-            {
-                producto = _db.Productos.FirstOrDefault(p => p.Id == l.ProductoId);
-                if (producto == null)
-                    throw new InvalidOperationException($"Producto {l.ProductoId} no existe.");
-
-                productosPorId[l.ProductoId] = producto;
-            }
-
+            var producto = productosPorId[l.ProductoId];
             var linea = new LineaPedido
             {
                 ProductoId = producto.Id,
@@ -123,7 +122,7 @@ public class PedidoService
         //    SaveChanges: pedido e inventario se confirman (o se revierten) en la misma
         //    transacción, y no se retiene ninguna transacción mientras se espera a la
         //    pasarela. Si otro cliente se llevó las unidades, aquí se corta sin cobrar.
-        Reservar(pedido, productosPorId);
+        Reservar(pedido, productosPorId, cantidadesPorProducto);
 
         // 4b) Constancia de soporte: solo tiene sentido con el pedido ya identificado, por
         //     eso se emite después de reservar y antes de cobrar. Una sola entrada, con
@@ -153,6 +152,32 @@ public class PedidoService
         return pedido;
     }
 
+    private static Dictionary<int, int> ValidarLineas(List<LineaPedidoDto>? lineas)
+    {
+        if (lineas is null || lineas.Count == 0)
+            throw new InvalidOperationException("El pedido debe incluir al menos una línea.");
+
+        // Una cantidad negativa no puede compensar otra línea del mismo producto.
+        foreach (var linea in lineas)
+        {
+            if (linea is null || linea.ProductoId <= 0)
+                throw new InvalidOperationException("Cada línea debe indicar un producto válido.");
+            if (linea.Cantidad <= 0)
+                throw new ArgumentOutOfRangeException(nameof(linea.Cantidad), "La cantidad debe ser mayor que cero.");
+        }
+
+        var cantidades = new Dictionary<int, int>();
+        foreach (var linea in lineas)
+        {
+            var total = (long)cantidades.GetValueOrDefault(linea.ProductoId) + linea.Cantidad;
+            if (total > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(linea.Cantidad),
+                    $"La cantidad total del producto {linea.ProductoId} supera el máximo de {int.MaxValue}.");
+            cantidades[linea.ProductoId] = (int)total;
+        }
+        return cantidades;
+    }
+
     /// <summary>
     /// Reserva el inventario del pedido completo y lo guarda como Pendiente en un único
     /// SaveChanges. Primero valida todas las líneas (agregadas por producto) para no
@@ -160,12 +185,13 @@ public class PedidoService
     /// adelantó entre la lectura y el guardado, EF Core lanza DbUpdateConcurrencyException
     /// y el pedido no se registra ni se cobra.
     /// </summary>
-    private void Reservar(Pedido pedido, IDictionary<int, Producto> productosPorId)
+    private void Reservar(Pedido pedido, IDictionary<int, Producto> productosPorId,
+        IReadOnlyDictionary<int, int> cantidadesPorProducto)
     {
         try
         {
-            foreach (var grupo in pedido.Lineas.GroupBy(l => l.ProductoId))
-                _inventario.ValidarDisponibilidad(productosPorId[grupo.Key], grupo.Sum(l => l.Cantidad));
+            foreach (var (id, cantidad) in cantidadesPorProducto)
+                _inventario.ValidarDisponibilidad(productosPorId[id], cantidad);
 
             foreach (var linea in pedido.Lineas)
                 _inventario.DescontarStock(productosPorId[linea.ProductoId], linea.Cantidad);

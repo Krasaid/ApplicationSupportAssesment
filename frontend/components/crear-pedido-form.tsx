@@ -21,8 +21,35 @@ import {
 
 interface LineaForm {
   productoId: number;
-  cantidad: number;
+  cantidadTexto: string;
   precioUnitario: number;
+}
+
+const CANTIDAD_MAXIMA = 2147483647; // int del DTO, también al sumar un producto repetido.
+
+function validarLineas(lineas: LineaForm[]) {
+  const cantidades = new Map<number, number>();
+  return lineas.map((linea) => {
+    const cantidad = Number(linea.cantidadTexto);
+    let error = "";
+    if (!linea.cantidadTexto) {
+      error = "Ingresa una cantidad.";
+    } else if (
+      !/^\d+$/.test(linea.cantidadTexto) ||
+      !Number.isInteger(cantidad) ||
+      cantidad < 1
+    ) {
+      error = "La cantidad debe ser un entero mayor que cero.";
+    } else {
+      const total = (cantidades.get(linea.productoId) ?? 0) + cantidad;
+      if (total > CANTIDAD_MAXIMA) {
+        error = `El máximo por producto es ${CANTIDAD_MAXIMA} unidades.`;
+      } else {
+        cantidades.set(linea.productoId, total);
+      }
+    }
+    return { ...linea, cantidad, error };
+  });
 }
 
 // Precios de referencia del catálogo sembrado (ver SeedData).
@@ -38,7 +65,7 @@ export function CrearPedidoForm() {
   const [codigoCupon, setCodigoCupon] = useState("");
   const [porcentajeCupon, setPorcentajeCupon] = useState("0");
   const [lineas, setLineas] = useState<LineaForm[]>([
-    { productoId: 2, cantidad: 1, precioUnitario: 49.9 },
+    { productoId: 2, cantidadTexto: "1", precioUnitario: 49.9 },
   ]);
   const [pedido, setPedido] = useState<Pedido | null>(null);
   const [hidratado, setHidratado] = useState(false);
@@ -54,31 +81,39 @@ export function CrearPedidoForm() {
   }, []);
 
   function agregarLinea() {
-    setLineas([...lineas, { productoId: 1, cantidad: 1, precioUnitario: 25.0 }]);
+    setLineas([...lineas, { productoId: 1, cantidadTexto: "1", precioUnitario: 25.0 }]);
   }
 
   function eliminarLinea(index: number) {
-    setLineas(lineas.filter((_, i) => i !== index));
+    setLineas((actuales) =>
+      actuales.length > 1 ? actuales.filter((_, i) => i !== index) : actuales
+    );
   }
 
-  function actualizarLinea(index: number, productoId: number, cantidad: number) {
+  function actualizarLinea(
+    index: number,
+    productoId: number,
+    cantidadTexto: string
+  ) {
     const copia = [...lineas];
     copia[index] = {
       productoId,
-      cantidad,
+      cantidadTexto,
       precioUnitario: CATALOGO[productoId]?.precio ?? 0,
     };
     setLineas(copia);
   }
 
-  const totalEstimado = calcularTotalEstimado(
-    lineas,
-    Number(porcentajeCupon)
-  );
+  const lineasValidadas = validarLineas(lineas);
+  const pedidoValido =
+    lineasValidadas.length > 0 && lineasValidadas.every((l) => !l.error);
+  const totalEstimado = pedidoValido
+    ? calcularTotalEstimado(lineasValidadas, Number(porcentajeCupon))
+    : null;
 
   async function manejarEnvio(evento: FormEvent<HTMLFormElement>) {
     evento.preventDefault();
-    if (!hidratado || envioEnCurso.current) {
+    if (!hidratado || envioEnCurso.current || !pedidoValido) {
       return;
     }
 
@@ -92,7 +127,7 @@ export function CrearPedidoForm() {
       const creado = await crearPedido({
         ClienteId: Number(clienteId),
         CodigoCupon: codigoCupon || null,
-        Lineas: lineas.map((l) => ({
+        Lineas: lineasValidadas.map((l) => ({
           ProductoId: l.productoId,
           Cantidad: l.cantidad,
         })),
@@ -163,20 +198,24 @@ export function CrearPedidoForm() {
                 </Button>
               </div>
 
-              {lineas.map((linea, index) => (
+              {lineasValidadas.map((linea, index) => (
                 <div key={index} className="flex flex-wrap items-end gap-3">
                   <div className="min-w-0 flex-1 basis-full space-y-1 sm:basis-0">
-                    <span className="text-xs text-muted-foreground">
+                    <Label
+                      htmlFor={`producto-${index}`}
+                      className="text-xs font-normal text-muted-foreground"
+                    >
                       Producto
-                    </span>
+                    </Label>
                     <select
+                      id={`producto-${index}`}
                       className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                       value={linea.productoId}
                       onChange={(e) =>
                         actualizarLinea(
                           index,
                           Number(e.target.value),
-                          linea.cantidad
+                          linea.cantidadTexto
                         )
                       }
                     >
@@ -188,33 +227,62 @@ export function CrearPedidoForm() {
                     </select>
                   </div>
                   <div className="w-20 space-y-1 sm:w-24">
-                    <span className="text-xs text-muted-foreground">
+                    <Label
+                      htmlFor={`cantidad-${index}`}
+                      className="text-xs font-normal text-muted-foreground"
+                    >
                       Cantidad
-                    </span>
+                    </Label>
                     <Input
+                      id={`cantidad-${index}`}
                       type="number"
-                      value={linea.cantidad}
+                      min={1}
+                      max={CANTIDAD_MAXIMA}
+                      step={1}
+                      required
+                      aria-invalid={!!linea.error}
+                      aria-describedby={
+                        linea.error ? `error-cantidad-${index}` : undefined
+                      }
+                      value={linea.cantidadTexto}
                       onChange={(e) =>
                         actualizarLinea(
                           index,
                           linea.productoId,
-                          parseInt(e.target.value)
+                          e.target.value
                         )
                       }
                     />
                   </div>
                   <div className="min-w-0 flex-1 pb-2 text-right text-sm tabular-nums sm:w-28 sm:flex-none">
-                    {formatearMoneda(linea.precioUnitario * linea.cantidad)}
+                    {formatearMoneda(
+                      linea.error ? null : linea.precioUnitario * linea.cantidad
+                    )}
                   </div>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
                     aria-label="Eliminar línea"
+                    disabled={lineas.length === 1}
+                    title={
+                      lineas.length === 1
+                        ? "El pedido requiere al menos una línea"
+                        : undefined
+                    }
                     onClick={() => eliminarLinea(index)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" />
                   </Button>
+                  {linea.error ? (
+                    <p
+                      id={`error-cantidad-${index}`}
+                      role="alert"
+                      className="basis-full text-sm text-destructive"
+                    >
+                      {linea.error}
+                    </p>
+                  ) : null}
                 </div>
               ))}
             </div>
@@ -238,7 +306,7 @@ export function CrearPedidoForm() {
             <div className="space-y-3">
               <Button
                 type="submit"
-                disabled={!hidratado || enviando}
+                disabled={!hidratado || enviando || !pedidoValido}
                 aria-busy={enviando}
                 className="bg-emerald-700 text-white hover:bg-emerald-800 focus-visible:ring-emerald-700"
               >
