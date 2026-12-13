@@ -36,3 +36,81 @@ El orden importa: cobro y descuento de stock ocurren **antes** de guardar el ped
 - **Cobro:** decisión en Application (`PedidoService.cs:78-90`: cuándo cobrar, cuánto y qué hacer con la respuesta) e implementación en Infrastructure (`PasarelaPagoService.cs:12-23`), detrás del puerto `IPasarelaPagoService`.
 - **Inventario:** `InventarioService.DescontarStock` (`InventarioService.cs:17-30`), invocado desde `PedidoService.cs:92-94` **después** de cobrar.
 - **Impuestos:** no hay servicio dedicado; es una constante privada en `PedidoService` (`TasaImpuesto = 0.13m`, `:10`) aplicada sobre el subtotal **antes** de descontar el cupón (`:69`).
+
+## Parte 1 — Triage y priorización
+
+Criterio de orden: primero lo que mueve dinero o expone datos (P0), después lo que rompe la venta del cliente (P1), después lo que degrada la operación interna (P2). La columna **Contención** es lo que haría hoy, sin causa confirmada.
+
+| Ticket | Severidad e impacto | Urgencia y por qué | Contención (sin causa) | Escalar / informar |
+|---|---|---|---|---|
+| **TICK-205** pago caído se marca Pagado | **P0 · dinero.** Pedidos Pagado sin cobro real: descuadre contable y pérdida directa. | Máxima: cada minuto produce comprobantes de pagos que no existen. | Sacar la lista de pedidos Pagado sin referencia de pago del día y congelarla; no reintentar cobros a mano hasta tener el listado. | Líder técnico + Finanzas + proveedor de la pasarela; gerencia si hay pérdida. |
+| **TICK-206** buscador con inyección SQL | **P0 · seguridad.** El término del usuario se concatena en SQL crudo (`ProductoRepository.cs:23`): lectura de toda la BD con el usuario de la app (clientes incluidos). | Máxima: explotable sin credenciales y sin dejar rastro claro en el panel de la API. | Bloquear `'`, `--`, `;` en `/api/productos/buscar` (regla en el proxy/WAF) y revisar los permisos del usuario de BD. | Seguridad/Infosec + DBA + jefe de desarrollo (evaluar notificación por datos personales). |
+| **TICK-301** XSS en el buscador del panel | **P0/P1 · seguridad.** `dangerouslySetInnerHTML` con el término y el nombre del producto (`buscador-productos.tsx:75-79`) ejecuta JS en la sesión de un agente: robo de sesión y acciones en su nombre. | Alta: el panel lo usan empleados con acceso a datos de clientes. | Pedir a soporte que no use el buscador hasta el fix (o desplegar la versión sin esa línea). | Seguridad + dueño del panel. |
+| **TICK-201** stock en −1 / sobreventa | **P1 · datos y negocio.** Se venden unidades inexistentes; inventario y contabilidad descuadran e incumplimos con clientes. | Alta: se repite con cada pedido concurrente en productos de stock bajo. | Congelar la venta de productos con stock ≤ 1 y cruzar los pedidos Pagado del día contra unidades disponibles. | Logística/almacén + Finanzas + líder técnico. |
+| **TICK-203** 500 al confirmar ciertos pedidos | **P1 · clientes.** El pedido muere después de cobrar y descontar: cliente sin comprobante y posible cobro huérfano. | Alta: afecta a todo cliente sin email y a todo cupón inexistente. | Pedir a atención al cliente que no reintente y registrar esos pedidos a mano; buscar descuentos de stock sin pedido. | Atención al cliente + Finanzas (conciliación de cobros). |
+| **TICK-202** impuesto y vigencia del cupón | **P1 · dinero.** Se cobra 13 % sobre el subtotal sin descuento (sobrecobro) y los cupones vencidos siguen aplicando ~6 h por mezclar UTC con hora local. | Alta: sobrecargo sistemático a clientes con cupón. | Pedir el listado de pedidos con cupón del mes y calcular el sobrecobro para decidir nota de crédito. | Finanzas + Marketing (dueños de la promo). |
+| **TICK-302** montos del panel no cuadran | **P1 · clientes.** El agente confirma un monto y se cobra otro; riesgo de disputa y de cobro indebido. | Alta: pasa en cada pedido con cupón o precio desactualizado. | Instruir que no se use el "estimado del panel" para confirmar: vale el total que devuelve la API. | Atención al cliente + Finanzas. |
+| **TICK-303** doble clic crea dos pedidos | **P1 · clientes y dinero.** Dos pedidos y dos cobros por el mismo carrito. | Media-alta: no necesita concurrencia, lo provoca cualquiera. | Avisar a los agentes (un clic, esperar) y revisar duplicados del día por cliente e importe para reversar. | Finanzas. |
+| **TICK-306** el reporte de hoy sale vacío | **P2 · operación.** Decisiones con datos incompletos del día; el rango se interpreta en UTC contra fechas locales. | Media: se usa en el cierre diario. | Documentar que "hasta" debe ponerse con el día siguiente. | Finanzas. |
+| **TICK-305** API caída se ve como "sin datos" | **P2 · operación.** El panel oculta el error (`api.ts:16-18` y `:40-42`); el agente decide sobre información falsa y nadie se entera. | Media, pero enmascara todos los demás incidentes. | Verificar la API antes de reportar "no hay datos"; revisar la consola del navegador al reportar. | Dueño del panel. |
+| **TICK-304** el panel se congela con rangos grandes | **P2 · productividad.** El hilo se bloquea al renderizar miles de filas. | Baja-media: molesta, no corrompe datos. | Pedir rangos de un día y exportar por partes. | Dueño del panel. |
+| **TICK-204** reporte de ventas tarda ~55 s | **P2 · operación.** Finanzas no puede cerrar y la petición expira antes de responder. | Media: empeora a medida que crece el volumen. | Ejecutar rangos de un día, fuera de horario; subir el timeout mientras tanto. | Finanzas + DBA. |
+
+## Parte 2 — Diagnóstico con evidencia (sin corregir)
+
+Formato: **síntoma** (lo que ve el usuario) → **causa** (lo que hace el código) → **evidencia** → **reproducción controlada**.
+
+### D1 · TICK-203 — 500 al confirmar el pedido (dos caminos distintos)
+
+- **Síntoma:** pantalla de error al confirmar; "no es siempre", con un cliente concreto y con algunos cupones.
+- **Causa:** dos desreferencias nulas en `PedidoService.CrearPedido`.
+  1. `PedidoService.cs:110` → `cliente.Email.ToUpper()`: el cliente no tiene email.
+  2. `PedidoService.cs:62` → `cupon.FechaExpiracionUtc` sin comprobar si `FirstOrDefault` devolvió `null`: el código de cupón no existe.
+- **Evidencia:** log 09:31 `cliente=2 lineas=2` y `NullReferenceException` a las 09:31:07.244; `SeedData.cs:22` siembra a Bruno Díaz con `Email = null`; log 10:02 `cupon=PROMO50` con `NullReferenceException` en la línea 64 del stack; `SeedData.cs:25-30` solo siembra `BIENVENIDA10` y `EXPIRADO`, **PROMO50 no existe**. Además el compilador marca ambas líneas: `CS8602` en `PedidoService.cs:62` y `:110`.
+- **Reproducción:** con la API y la BD locales, `POST /api/pedidos` con `clienteId: 2` y una línea → 500; otro con `codigoCupon: "PROMO50"` → 500. Después de cada uno, comprobar el stock: bajó y no existe pedido, porque el descuento de inventario se confirma (`InventarioService.cs:29`) antes de guardar el pedido (`PedidoService.cs:100-101`).
+- **No lo doy por cerrado:** el log muestra el **pedido 1103 creado para el cliente 2 a las 11:48**, cuando ese mismo cliente falla a las 09:31 con el mismo código. O el extracto mezcla versiones o falta una condición; lo aclaro con la reproducción antes de tocar el código.
+
+### D2 · TICK-201 — stock en −1 con dos pedidos
+
+- **Síntoma:** dos pedidos Pagado de un monitor con una sola unidad y el stock queda en −1.
+- **Causa:** el descuento es *leer → comprobar → escribir* sin atomicidad (`InventarioService.cs:19-29`, con `SaveChanges` por línea), `RowVersion` está declarado en el modelo pero no se configura como token de concurrencia, y el stock se confirma **antes** de que el pedido exista (`:29` frente a `PedidoService.cs:100-101`), así que un fallo posterior deja unidades descontadas sin pedido.
+- **Evidencia:** log 11:48:13.119 y 11:48:13.140, dos pedidos del producto 4 (Monitor) con 23 ms de diferencia, stock final −1; `SeedData.cs:17` siembra el Monitor con 2 unidades; el crash de las 09:31 (D1) es exactamente un descuento que se confirma y un pedido que nunca se guarda.
+- **Reproducción:** dejar el Monitor con 1 unidad, lanzar dos `POST /api/pedidos` simultáneos (dos procesos `curl` en paralelo) y verificar que ambos responden 200 y que el stock no cuadra con lo vendido. Repetir con una línea extra para forzar el fallo entre el descuento y el guardado.
+- **Límite honesto:** el −1 no se reconstruye solo con las líneas del extracto (es parcial y no muestra todas las ventas del Monitor); lo que sí prueban las 11:48 es que dos pedidos se confirmaron con 23 ms de diferencia y el stock quedó por debajo de cero. Cuál de los dos mecanismos domina lo dice la prueba controlada.
+
+### D3 · TICK-205 — timeout de la pasarela marcado como pagado
+
+- **Síntoma:** pedidos "Pagado" que la pasarela nunca cobró; el cliente recibe comprobante.
+- **Causa:** `catch` vacío en `PedidoService.cs:86-90`: cualquier excepción del cobro (incluido `TimeoutException` de `PasarelaPagoService.cs:16`) se traduce en `EstadoPedido.Pagado`, y no se guarda referencia ni intento de pago.
+- **Evidencia:** log 13:05 con duración de 5.571 s (por encima del timeout de 5 s) y `estado=Pagado` sin referencia; el propio código no tiene rama de "pago en revisión".
+- **Reproducción:** forzar el camino de timeout del proveedor (o apuntar a un proveedor lento) y enviar un pedido; esperado hoy: 200 con `Estado = Pagado` y sin identificador de transacción.
+
+### D4 · TICK-204 — reporte de ventas en 54.8 s
+
+- **Síntoma:** casi un minuto de espera y a veces expira antes de cargar, con más volumen.
+- **Causa:** N+1 en `ReporteService.cs:27-33`: trae todos los pedidos del rango con `ToList()` y por cada uno ejecuta dos consultas más (líneas y cliente) → `1 + 2N` viajes a la BD, sin `AsNoTracking` ni proyección.
+- **Evidencia:** log 12:20:44 → 12:21:39, `Duración: 54.812 s (timeout cliente=30s)`: la API respondió 24 s después de que el panel ya había abandonado la petición. El ticket dice que empeoró "cuando creció el volumen de pedidos", que es la firma del N+1 (1 + 2N viajes por rango).
+- **Reproducción:** sembrar 5 000 pedidos de prueba y cronometrar `GET /api/reportes/ventas?desde=…&hasta=…` con `curl -w '%{time_total}'`; comparar contra la misma consulta con `Include` y proyección a `FilaReporte`.
+
+### D5 · TICK-206 — inyección SQL en el buscador
+
+- **Síntoma:** "resultados extraños o errores" al escribir ciertos caracteres.
+- **Causa:** concatenación del término del usuario en SQL crudo: `"… LIKE '%" + termino.ToLower() + "%'"` ejecutado con `FromSqlRaw` (`ProductoRepository.cs:23-24`). No hay parámetro, así que una comilla rompe la consulta y un `OR 1=1` cambia el resultado.
+- **Evidencia:** el código citado; es el único punto del sistema que arma SQL a mano; el controlador pasa el término sin validar (`ApiControllers.cs:16-21`); el frontend además lo interpola sin `encodeURIComponent` (`api.ts:13`), lo que rompe términos con `&` o `#` antes de llegar.
+- **Reproducción:** `curl "…/api/productos/buscar?termino='"` → error de Postgres; `termino=' OR 1=1 --` → devuelve todo el catálogo, también inactivos si se ajusta el `WHERE`. Contra la BD de desarrollo, nunca producción.
+
+### D6 · TICK-302 / 306 / 202 — montos y fechas calculados dos veces
+
+- **Síntoma:** subtotales con muchos decimales, total del panel distinto al cobrado y el reporte del día de hoy vacío.
+- **Causa:**
+  1. **Decimales:** el formulario pinta `precioUnitario * cantidad` en crudo (`crear-pedido-form.tsx:161`), con float de JS: 3 teclados → `149.70000000000002`.
+  2. **Total distinto:** el panel recalcula con el % de cupón que teclea el agente (`money.ts`), no con el cupón real; si el backend lo considera vencido aplica 0. Con `BIENVENIDA10` y subtotal 49.90: panel 51.397, API 56.387.
+  3. **Impuesto:** ambos aplican 13 % sobre el subtotal **antes** del descuento (`PedidoService.cs:69` y `money.ts:30-32`), así que el impuesto se cobra sobre dinero que no se paga.
+  4. **Fechas:** `desde`/`hasta` llegan sin zona y se comparan con `<=` contra `FechaUtc` (`ApiControllers.cs:49-51`, `ReporteService.cs:28`); `hasta=hoy` significa hoy 00:00, así que el día en curso nunca entra y las ventas de 18:00–23:59 locales caen en el día anterior.
+- **Evidencia:** el cobro de las 09:14 es `monto=56.39`, exactamente `49.90 × 1.13`: impuesto calculado sobre el subtotal sin descuento. El reporte de las 12:20 pide `hasta=2026-06-02`, que se evalúa como `<= 02/06 00:00`, así que no puede incluir los pedidos de las 09:14 y 11:48 del mismo día. Y la nota de marketing ("el cupón no aplica nada de descuento aunque no marca error") encaja con el cupón `EXPIRADO` cayendo en el `if` sin avisar, mientras el inexistente sí revienta.
+- **Reproducción:** crear un pedido con fecha de hoy y consultar el reporte con `hasta=hoy` (no aparece); cargar un pedido con `BIENVENIDA10` y comparar el estimado del panel con el total de la respuesta.
+
+### Lo que no asumo
+
+- La única evidencia de los tickets son los reportes de usuarios y el extracto de 37 líneas; no hay métricas ni trazas, así que la causa de cada síntoma se confirma reproduciendo, no leyendo el ticket.
+- El −1 del stock y el pedido 1103 del cliente 2 no cierran con el código actual: son las dos primeras cosas que verificaría en la reproducción.
