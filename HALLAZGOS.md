@@ -114,3 +114,24 @@ Formato: **síntoma** (lo que ve el usuario) → **causa** (lo que hace el códi
 
 - La única evidencia de los tickets son los reportes de usuarios y el extracto de 37 líneas; no hay métricas ni trazas, así que la causa de cada síntoma se confirma reproduciendo, no leyendo el ticket.
 - El −1 del stock y el pedido 1103 del cliente 2 no cierran con el código actual: son las dos primeras cosas que verificaría en la reproducción.
+
+## Parte 3 — Corrección de defectos
+
+Cada corrección va en su propio commit, con el cambio mínimo que ataca la causa y su prueba de regresión. El orden es por riesgo: primero dinero y seguridad, luego contrato de la API y observabilidad, al final rendimiento.
+
+### TICK-206 — inyección SQL en el buscador de productos
+
+- **Antes** (`ProductoRepository.cs:19-24`): la consulta se armaba pegando el término del usuario dentro del texto SQL y se ejecutaba con `FromSqlRaw` → `SELECT * FROM "Productos" WHERE "Activo" = true AND LOWER("Nombre") LIKE '%<lo que escriba el usuario>%'`.
+- **Después** (`ProductoRepository.cs:19-27`): la misma búsqueda se expresa en LINQ —`Where(p => p.Activo && p.Nombre.ToLower().Contains(patron))`— y el término viaja como **parámetro** de la consulta que genera EF Core.
+- **Por qué es correcto:** deja de existir una cadena SQL construida con datos del usuario. EF Core parametriza el valor (nunca se reinterpreta como sintaxis) y además escapa los comodines `%` y `_`, así que el término solo puede coincidir como texto. Se conserva el comportamiento del catálogo: solo productos activos y búsqueda sin distinguir mayúsculas (la comparación se hace en minúsculas, ahora en la base, no en memoria).
+- **Prueba de regresión:** `FixesEsperadosTests.TICK206_Buscador_NoPermiteInyeccionNiRompeConComilla` (antes `Skip`), que busca `' OR 1=1 --` y espera no recibir el catálogo, y `o'brien`, que antes reventaba con 500.
+- **Efectos colaterales:** ninguno en el contrato (`GET /api/productos/buscar?termino=…` sigue devolviendo el mismo JSON). El término vacío sigue devolviendo todo el catálogo activo, igual que antes. Sin parámetro, el 400 automático de `[ApiController]` no cambia.
+- **Verificación real** contra PostgreSQL (no solo SQLite de las pruebas), con la API levantada:
+
+```
+termino=mouse            -> 200 [{"Id":3,"Nombre":"Mouse Inalámbrico",...}]
+termino=o'brien          -> 200 []
+termino=' OR 1=1--       -> 200 []
+termino=%%               -> 200 []
+termino=MOUSE            -> 200 [{"Id":3,...}]     (sigue sin distinguir mayúsculas)
+```

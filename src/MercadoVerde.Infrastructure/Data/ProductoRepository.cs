@@ -15,13 +15,17 @@ public class ProductoRepository : IProductoRepository
     }
 
     // Búsqueda de productos por nombre para el catálogo público.
-    // El término de búsqueda llega directamente desde la query string del usuario.
+    // El término de búsqueda llega desde la query string del usuario: se usa como
+    // valor de la consulta (parámetro), nunca como fragmento de SQL.
     public List<Producto> BuscarPorNombre(string termino)
     {
-        // Se arma la consulta SQL concatenando el texto recibido del usuario.
-        // (Búsqueda sin distinguir mayúsculas/minúsculas, como el catálogo público.)
-        var sql = "SELECT * FROM \"Productos\" WHERE \"Activo\" = true AND LOWER(\"Nombre\") LIKE '%" + termino.ToLower() + "%'";
-        return _db.Productos.FromSqlRaw(sql).ToList();
+        // LINQ parametrizado: EF Core envía el término como parámetro y escapa los
+        // comodines, así que una comilla no rompe la consulta y un payload de
+        // inyección se busca como texto literal.
+        var patron = (termino ?? string.Empty).ToLower();
+        return _db.Productos
+            .Where(p => p.Activo && p.Nombre.ToLower().Contains(patron))
+            .ToList();
     }
 
     public Producto? ObtenerPorId(int id) => _db.Productos.FirstOrDefault(p => p.Id == id);
