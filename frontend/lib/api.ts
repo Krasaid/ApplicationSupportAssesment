@@ -23,7 +23,13 @@ export async function crearPedido(dto: CrearPedidoDto): Promise<Pedido> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(dto),
+    cache: "no-store",
   });
+  // Un fallo del cobro se propaga como error: el formulario no debe mostrar un
+  // pedido inexistente ni volver a enviar la solicitud por su cuenta.
+  if (!res.ok) {
+    throw new Error(`La API rechazó el pedido (HTTP ${res.status}).`);
+  }
   return (await res.json()) as Pedido;
 }
 
