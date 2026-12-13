@@ -135,3 +135,37 @@ termino=' OR 1=1--       -> 200 []
 termino=%%               -> 200 []
 termino=MOUSE            -> 200 [{"Id":3,...}]     (sigue sin distinguir mayúsculas)
 ```
+
+### TICK-205 — un cobro fallido dejaba el pedido como Pagado
+
+- **Antes** (`PedidoService.cs:93-113`): el `try` marcaba `Pagado` cuando la pasarela aprobaba, `Rechazado` cuando respondía `Aprobado = false` y, en el `catch`, **también `Pagado`** — cualquier excepción (timeout, proveedor caído, respuesta ilegible) se interpretaba como "cobro exitoso". Además el inventario se descontaba **siempre**, sin importar el resultado del cobro, y la aprobación se aceptaba sin revisar la referencia de la transacción.
+- **Después** (`PedidoService.cs`): la decisión vive en un único método privado, `CobrarYConciliar`, que llama a la pasarela **una sola vez** (sin reintentos) y devuelve una de tres conciliaciones; `CrearPedido` solo la traduce a estado y a movimiento de inventario:
+
+| Respuesta de la pasarela | Conciliación | Estado del pedido | Inventario |
+|---|---|---|---|
+| Aprobado con referencia | `Cobrado` | `Pagado` | Se descuenta |
+| `Aprobado = false` (con motivo) | `Rechazado` | `Rechazado` | No se toca (reserva liberada) |
+| `TimeoutException`, caída, error no clasificable | `Indeterminado` | `Pendiente` | No se toca (reserva retenida) |
+| Aprobado **sin** referencia | `Indeterminado` | `Pendiente` | No se toca |
+| Respuesta nula | `Indeterminado` | `Pendiente` | No se toca |
+| `ArgumentException`/`FormatException`/`NotSupportedException` | `Rechazado` | `Rechazado` | No se toca |
+
+- **Por qué es correcto:** el estado por omisión ante la duda es `Pendiente`, no `Pagado`, que es lo único seguro cuando no hay prueba de que el dinero entró; `Rechazado` solo se asigna cuando la pasarela lo afirma (rechazo explícito) o cuando el error ocurre antes de enviar la petición (validación local). No hay reintento automático: un reintento a ciegas sobre un resultado indeterminado puede cobrar dos veces. La aprobación sin referencia se trata como no confirmada porque no hay con qué conciliar contra el estado de cuenta.
+- **Observabilidad:** `PedidoService` recibe un `ILogger<PedidoService>` (opcional, `NullLogger` por defecto para no romper la construcción en pruebas). Cada resultado deja una línea con el id del pedido, el monto y la referencia: `Warning` para rechazo, `Error` para resultado indeterminado o aprobación sin referencia. Una falla ya no puede quedar invisible.
+- **Auditoría:** el pedido se guarda como `Pendiente` **antes** de cobrar (`_db.Pedidos.Add` + `SaveChanges`) y se actualiza después. Así un timeout deja un registro con id, monto y hora que se puede conciliar con la pasarela; antes, si el proceso moría o el comprobante fallaba, no quedaba nada.
+- **Prueba de regresión:** `FixesEsperadosTests.TICK205_CobroQueFalla_NoDejaPedidoPagado` (antes `Skip`), con una pasarela que lanza `TimeoutException`.
+- **Efectos colaterales declarados:**
+  - Si el cobro se aprueba y luego falla el descuento de inventario, el pedido queda persistido como `Pagado` y la excepción sube igual que antes; la diferencia es que ahora es visible y conciliable en vez de inexistente.
+  - El comprobante se sigue generando para todos los estados, igual que antes (cambiarlo es de otro ticket); con `Rechazado`/`Pendiente` el correo no debería enviarse como confirmación de pago.
+  - `Pedido.ReferenciaPago` **no existe** en el modelo ni en la base: la referencia de la transacción aprobada solo queda en el log. Guardarla requiere una columna nueva y su migración; queda como siguiente paso.
+- **Verificación real** contra PostgreSQL, API levantada en un puerto temporal (16 pedidos, pasarela simulada):
+
+```
+producto 1 (stock 5), 6 pedidos -> 4 Pagado, 2 Pendiente; stock final 1   (solo descontó los 4 cobrados)
+producto 3 (stock 10), 10 pedidos -> 8 Pagado, 1 Pendiente, 1 Rechazado; stock final 2
+Pedido 15: "cobro rechazado por la pasarela (Fondos insuficientes). Se libera la reserva."  -> Rechazado
+Pedido 10: "resultado de cobro indeterminado de 17.5150. Queda Pendiente..."                -> Pendiente
+Pedido 2:  "cobro aprobado por 28.2500, referencia c4c743d2..."                             -> Pagado
+```
+
+`dotnet test`: 4 correctas, 0 con error, 2 omitidas (TICK-202 y TICK-203, aún sin corregir).
