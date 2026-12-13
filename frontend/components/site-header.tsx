@@ -10,15 +10,15 @@ const navItems = [
 export function SiteHeader() {
   return (
     <header className="sticky top-0 z-40 w-full border-b bg-background/95 backdrop-blur">
-      <div className="container flex h-16 items-center justify-between">
+      <div className="container flex min-h-16 flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2">
         <Link href="/" className="flex items-center gap-2 font-bold">
-          <Leaf className="h-5 w-5 text-primary" />
+          <Leaf className="h-5 w-5 shrink-0 text-primary" />
           <span>MercadoVerde</span>
-          <span className="text-xs font-normal text-muted-foreground">
+          <span className="hidden text-xs font-normal text-muted-foreground sm:inline">
             · Panel de soporte
           </span>
         </Link>
-        <nav className="flex items-center gap-1">
+        <nav className="flex flex-wrap items-center gap-1">
           {navItems.map((item) => (
             <Link
               key={item.href}

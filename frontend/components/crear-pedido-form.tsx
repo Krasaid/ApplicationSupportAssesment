@@ -143,14 +143,19 @@ export function CrearPedidoForm() {
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <Label>Líneas del pedido</Label>
-                <Button variant="outline" size="sm" onClick={agregarLinea}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={agregarLinea}
+                >
                   <Plus className="mr-1 h-4 w-4" /> Agregar línea
                 </Button>
               </div>
 
               {lineas.map((linea, index) => (
-                <div key={index} className="flex items-end gap-3">
-                  <div className="flex-1 space-y-1">
+                <div key={index} className="flex flex-wrap items-end gap-3">
+                  <div className="min-w-0 flex-1 basis-full space-y-1 sm:basis-0">
                     <span className="text-xs text-muted-foreground">
                       Producto
                     </span>
@@ -172,7 +177,7 @@ export function CrearPedidoForm() {
                       ))}
                     </select>
                   </div>
-                  <div className="w-24 space-y-1">
+                  <div className="w-20 space-y-1 sm:w-24">
                     <span className="text-xs text-muted-foreground">
                       Cantidad
                     </span>
@@ -188,12 +193,14 @@ export function CrearPedidoForm() {
                       }
                     />
                   </div>
-                  <div className="w-28 pb-2 text-right text-sm">
+                  <div className="min-w-0 flex-1 pb-2 text-right text-sm tabular-nums sm:w-28 sm:flex-none">
                     {linea.precioUnitario * linea.cantidad}
                   </div>
                   <Button
+                    type="button"
                     variant="ghost"
                     size="icon"
+                    aria-label="Eliminar línea"
                     onClick={() => eliminarLinea(index)}
                   >
                     <Trash2 className="h-4 w-4 text-destructive" />
@@ -219,19 +226,29 @@ export function CrearPedidoForm() {
             </div>
 
             <div className="space-y-3">
-              <Button type="submit" disabled={enviando} aria-busy={enviando}>
+              <Button
+                type="submit"
+                disabled={enviando}
+                aria-busy={enviando}
+                className="bg-emerald-700 text-white hover:bg-emerald-800 focus-visible:ring-emerald-700"
+              >
                 {enviando ? (
-                  <>
-                    <Loader2
-                      className="mr-2 h-4 w-4 animate-spin"
-                      aria-hidden="true"
-                    />
-                    Procesando pedido...
-                  </>
-                ) : (
-                  "Confirmar y cobrar pedido"
-                )}
+                  <Loader2
+                    className="mr-2 h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
+                ) : null}
+                Confirmar y cobrar pedido
               </Button>
+              {enviando ? (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className="text-sm text-foreground"
+                >
+                  Procesando pedido...
+                </p>
+              ) : null}
               {errorEnvio ? (
                 <p
                   role="alert"
