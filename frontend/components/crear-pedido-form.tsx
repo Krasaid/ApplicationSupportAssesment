@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Loader2, Plus, Trash2 } from "lucide-react";
 
-import { crearPedido } from "@/lib/api";
+import { crearPedido, esErrorApi } from "@/lib/api";
 import { calcularTotalEstimado, formatearMoneda } from "@/lib/money";
-import type { Pedido } from "@/lib/types";
+import { codigoEstado, NOMBRE_ESTADO, type Pedido } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -85,6 +85,8 @@ export function CrearPedidoForm() {
     envioEnCurso.current = true;
     setEnviando(true);
     setErrorEnvio(null);
+    // El comprobante anterior deja de ser válido en cuanto se envía otro pedido.
+    setPedido(null);
 
     try {
       const creado = await crearPedido({
@@ -96,11 +98,13 @@ export function CrearPedidoForm() {
         })),
       });
       setPedido(creado);
-    } catch {
+    } catch (error) {
       // Nunca se reintenta el cobro por cuenta propia: si la respuesta se
       // perdió, el pedido pudo haberse registrado igual en la tienda.
       setErrorEnvio(
-        "No se pudo confirmar el pedido. Verifica en Soporte si el cobro quedó registrado antes de volver a intentarlo."
+        esErrorApi(error)
+          ? error.mensajeUsuario
+          : "No se pudo confirmar el pedido. Verifica en Soporte si el cobro quedó registrado antes de volver a intentarlo."
       );
     } finally {
       envioEnCurso.current = false;
@@ -200,7 +204,7 @@ export function CrearPedidoForm() {
                     />
                   </div>
                   <div className="min-w-0 flex-1 pb-2 text-right text-sm tabular-nums sm:w-28 sm:flex-none">
-                    {linea.precioUnitario * linea.cantidad}
+                    {formatearMoneda(linea.precioUnitario * linea.cantidad)}
                   </div>
                   <Button
                     type="button"
@@ -288,38 +292,68 @@ export function CrearPedidoForm() {
           </CardContent>
         </Card>
 
-        {pedido && (
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-lg">Pedido #{pedido.Id}</CardTitle>
-              <CardDescription>Respuesta de la API.</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-2 text-sm">
-              <Row label="Subtotal" value={formatearMoneda(pedido.Subtotal)} />
-              <Row label="Descuento" value={formatearMoneda(pedido.Descuento)} />
-              <Row label="Impuesto" value={formatearMoneda(pedido.Impuesto)} />
-              <Separator />
-              <Row
-                label="Total cobrado"
-                value={formatearMoneda(pedido.Total)}
-                bold
-              />
-              <div className="pt-2">
-                <Badge
-                  variant={
-                    pedido.Estado === "Pagado" || pedido.Estado === 1
-                      ? "success"
-                      : "warning"
-                  }
-                >
-                  {String(pedido.Estado)}
-                </Badge>
-              </div>
-            </CardContent>
-          </Card>
-        )}
+        {pedido ? <ResultadoPedido pedido={pedido} /> : null}
       </div>
     </div>
+  );
+}
+
+function ResultadoPedido({ pedido }: { pedido: Pedido }) {
+  const codigo = codigoEstado(pedido.Estado);
+  const nombre = codigo !== null ? NOMBRE_ESTADO[codigo] : "Estado desconocido";
+  // Pares de color con contraste medido (>= 4.5:1); las variantes globales del
+  // badge no lo cumplen con texto blanco.
+  const claseBadge =
+    codigo === 1
+      ? "border-transparent bg-emerald-700 text-white"
+      : codigo === 0
+      ? "border-transparent bg-amber-300 text-amber-950"
+      : codigo === 2
+      ? "border-transparent bg-red-700 text-white"
+      : "border-transparent bg-slate-200 text-slate-900";
+
+  // Un 200 puede traer un pedido rechazado o pendiente: el texto no debe
+  // afirmar que el cliente fue cobrado salvo que el estado sea Pagado.
+  const descripcion =
+    codigo === 1
+      ? "Pago confirmado por la pasarela."
+      : codigo === 0
+      ? "Pago pendiente de verificación: la pasarela todavía no confirmó el cobro."
+      : codigo === 2
+      ? "El pago fue rechazado. El cliente no fue cobrado."
+      : codigo === 3
+      ? "El pedido quedó cancelado y no se cobró."
+      : "La API devolvió un estado que el panel no reconoce. Verifica el pedido en la tienda antes de actuar.";
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="text-lg">Pedido #{pedido.Id}</CardTitle>
+          <Badge variant="outline" className={claseBadge}>
+            {nombre}
+          </Badge>
+        </div>
+        <CardDescription>{descripcion}</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-2 text-sm">
+        <Row label="Subtotal" value={formatearMoneda(pedido.Subtotal)} />
+        <Row label="Descuento" value={formatearMoneda(pedido.Descuento)} />
+        <Row label="Impuesto" value={formatearMoneda(pedido.Impuesto)} />
+        <Separator />
+        <Row
+          label={codigo === 1 ? "Total cobrado" : "Total del pedido"}
+          value={formatearMoneda(pedido.Total)}
+          bold
+        />
+        {codigo === 0 ? (
+          <p role="status" className="pt-2 text-sm text-foreground">
+            No repitas el pedido: el cobro puede estar en curso. Confirma su
+            estado en la tienda antes de volver a enviarlo.
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
 

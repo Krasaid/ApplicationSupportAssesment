@@ -33,6 +33,9 @@ export function calcularTotalEstimado(
 }
 
 // Formatea un monto para mostrarlo en la interfaz.
-export function formatearMoneda(monto: number): string {
+// Si el valor no llegó o no es un número (respuesta incompleta de la API),
+// devuelve una raya en lugar de lanzar una excepción al formatear.
+export function formatearMoneda(monto: number | null | undefined): string {
+  if (typeof monto !== "number" || !Number.isFinite(monto)) return "—";
   return "$" + monto.toFixed(2);
 }

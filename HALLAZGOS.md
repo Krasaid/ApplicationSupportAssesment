@@ -1,6 +1,6 @@
 # HALLAZGOS — Rene Fernando Martinez
 
-**MercadoVerde · Resumen.** Se priorizaron 12 incidentes. Se corrigieron los seis del backend (TICK-201 a TICK-206) y se limitó el descuento a **$15 por pedido**. Del panel quedó corregido el envío duplicado de pedidos (TICK-303); siguen pendientes TICK-301, TICK-302 y TICK-304 a TICK-306, y la conciliación automática de pagos inciertos.
+**MercadoVerde · Resumen.** Se priorizaron 12 incidentes. Se corrigieron los seis del backend (TICK-201 a TICK-206) y se limitó el descuento a **$15 por pedido**. Del panel se corrigieron el envío duplicado de pedidos (TICK-303) y el manejo de errores HTTP y estados de pago (TICK-305). Siguen pendientes TICK-301, TICK-302, TICK-304 y TICK-306, y la conciliación automática de pagos inciertos.
 
 La última ejecución registrada superó **48 pruebas unitarias y 1 de integración**. Con 5 000 pedidos, el reporte pasó de 10 001 consultas a una. La medición local también refleja que ahora solo se incluyen ventas pagadas.
 
@@ -105,7 +105,7 @@ Los cambios se agruparon por incidente. Las pruebas de regresión están en [Fix
 [ProductoRepository.BuscarPorNombre](src/MercadoVerde.Infrastructure/Data/ProductoRepository.cs) sustituyó el SQL concatenado por una consulta LINQ parametrizada. EF Core trata el término como texto, incluidos apóstrofos y comodines. Se mantienen el filtro de productos activos, la búsqueda sin distinguir mayúsculas y el JSON de `GET /api/productos/buscar`.
 
 - **Verificación.** Se reactivó la prueba de inyección y apóstrofos. En PostgreSQL, `mouse` y `MOUSE` devolvieron el producto 3. Las búsquedas con apóstrofos, texto de prueba de inyección y `%%` devolvieron 200 y una lista vacía.
-- **Compatibilidad.** El repositorio devuelve el catálogo activo para una cadena vacía. La API mantiene el 400 si falta el parámetro. Queda pendiente codificar el término en el panel.
+- **Compatibilidad.** El repositorio devuelve el catálogo activo para una cadena vacía. La API mantiene el 400 si falta el parámetro. El panel codifica el término en la URL desde TICK-305.
 
 ### TICK-205 — Confirmación del pago · `91300be` y `00a1ffa`
 
@@ -144,7 +144,7 @@ Dos compradores podían leer la misma existencia y venderla dos veces. La correc
 
 **Verificación.** Con dos contextos SQLite y una unidad, solo un pedido se guardó. El segundo hizo cero llamadas a la pasarela. La prueba falla al retirar el token. También se comprobó la devolución de tres unidades en dos líneas y que un producto agotado impide todo descuento parcial. En PostgreSQL, dos pedidos simultáneos produjeron un 200 (pedido 18 pendiente por demora), un 409 y stock final 0.
 
-**Riesgo.** El panel aún no distingue el 409 y no hay clave de idempotencia. Si falla la reserva inicial, se deben actualizar las existencias. Si el conflicto ocurre después del intento de cobro, se debe conciliar antes de repetir la operación.
+**Riesgo.** Desde TICK-305 el panel identifica el 409, pero la API no indica en qué etapa ocurrió ni ofrece una clave de idempotencia. Si falla la reserva inicial, se deben actualizar las existencias. Si el conflicto ocurre después del intento de cobro, se debe conciliar antes de repetir la operación.
 
 ### TICK-203 — Cupones y clientes sin correo · `94e91ff`
 
@@ -195,12 +195,21 @@ El 30 % de los pedidos de prueba estaba pendiente, rechazado o cancelado. Exclui
 - El orden por identificador ahora es explícito. El `INNER JOIN` omitiría pedidos sin cliente si se deshabilitara la clave foránea. Las entidades dejan de estar disponibles para edición mediante `ChangeTracker`.
 - Falta evaluar un índice compuesto en `Pedidos(FechaUtc, Estado)` mediante migración y paginar los resultados. Los rangos grandes aún cargan y serializan todas las filas.
 
-### TICK-303 — Envíos duplicados en el formulario · `panel`
+### Frontend
 
-- **Causa.** `enviar` en [crear-pedido-form.tsx](frontend/components/crear-pedido-form.tsx#L73) solo marcaba `enviando` con el estado de React y el botón no tenía `disabled`. Dos clics en el mismo tick leían el mismo `enviando = false`, así que dos clics rápidos abrían dos `POST /api/pedidos` y con ellos dos cobros. Un rechazo de la API tampoco se distinguía de un pedido creado ([api.ts](frontend/lib/api.ts#L30)).
-- **Solución.** Un `useRef` ([L48](frontend/components/crear-pedido-form.tsx#L48)) bloquea de forma síncrona antes del primer `await`; el estado `enviando` sigue gobernando la interfaz con botón `disabled`, `aria-busy` y «Procesando pedido...». El formulario es un `<form onSubmit>` ([L117](frontend/components/crear-pedido-form.tsx#L117)), de modo que clic y Enter pasan por el mismo manejador, y el `finally` libera el bloqueo tanto en éxito como en error.
-- **Evidencia.** Contra una API local con 3 s y 9 s de demora: un clic produjo un `POST`; dos Enter y un clic durante el proceso no produjeron ninguno; el botón solo admitió el clic siguiente cuando terminó la solicitud; un 500 mostró el aviso de Soporte, liberó el botón y no reenvió nada por su cuenta. El panel no tiene runner de pruebas propio y no se agregaron dependencias: la comprobación fue en navegador real contra el mock lento. `next lint`, `tsc --noEmit` y `next build` sin errores.
-- **Riesgo residual.** El bloqueo vive en la instancia del componente: evita solicitudes simultáneas desde esa pestaña, pero no garantiza idempotencia entre pestañas, dispositivos o sesiones. Tampoco cubre un cobro cuya respuesta se pierda en la red; para eso hace falta una clave de idempotencia por intento en el backend.
+#### TICK-303 — Envíos duplicados al confirmar
+
+- **Causa.** Dos clics podían iniciar dos cobros antes de que React actualizara el estado. Además, antes de la hidratación, el navegador podía enviar el formulario por su cuenta y recargar la página.
+- **Cambios.** `4692558` unificó clic y Enter en `onSubmit`. Un `useRef` bloquea el envío antes del primer `await` y `finally` lo libera. `7160748` mejoró la accesibilidad y la adaptación móvil. `8c47719` mantiene el botón deshabilitado hasta que React está listo. El [formulario](frontend/components/crear-pedido-form.tsx) conserva `enviando`, `aria-busy`, el aviso de progreso y los botones secundarios `type="button"`.
+- **Pruebas.** En Chromium se comprueba que clic y Enter no envíen ni recarguen la página antes de la hidratación y que dos Enter y un clic durante una solicitud lenta produzcan un único `POST`. Las pruebas previas con demoras de 3 y 9 s y un error 500 verificaron el desbloqueo sin reenvío automático.
+- **Límite.** El bloqueo dura mientras la solicitud está activa en esa pestaña. La prueba anterior registró dos envíos separados por 2.56 s porque el clic automatizado esperó a que terminara la demora de 2.5 s. Para cubrir reenvíos posteriores, otras pestañas o respuestas perdidas hace falta idempotencia en la API.
+
+#### TICK-305 — Errores HTTP y estados de pago
+
+- **Causa.** El buscador y el reporte confundían fallos con listas vacías. El formulario mostraba errores genéricos y rotulaba cualquier respuesta 200 como «Total cobrado», incluso si el estado numérico indicaba un pago pendiente o rechazado.
+- **Solución.** [api.ts](frontend/lib/api.ts) distingue validación, inventario, servidor, conexión y respuesta inesperada. Valida las listas y exige `Id`, `Total` y `Estado` en pedidos. Las consultas limpian datos anteriores, muestran alertas y permiten reintentar. El buscador descarta respuestas obsoletas. El panel [interpreta los estados](frontend/lib/types.ts) y solo muestra «Total cobrado» para `Pagado`. Los importes ausentes se muestran como «—».
+- **Pruebas en navegador con API simulada.** Se comprobaron los cuatro estados, errores 400, 409 y 500, desconexión, HTML y pedidos incompletos. En buscador y reporte se distinguieron listas vacías de fallos y se verificó la recuperación. El primer intento del 400 perdió el cupón al recargar la página antes de la hidratación. Con el formulario listo, la alerta muestra el detalle del servidor y permite corregir el pedido.
+- **Riesgo.** Un 409 puede ocurrir al reservar o al guardar el resultado del cobro. Ante un conflicto o una respuesta perdida, Soporte debe verificar el pedido antes de reenviarlo. El panel no reintenta cobros automáticamente.
 
 ## Parte 4 — Tope de $15 por pedido · `c37060c`
 
