@@ -7,6 +7,7 @@ using MercadoVerde.Infrastructure.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging;
 using System.Data.Common;
 using System.Text.Json;
 
@@ -792,6 +793,374 @@ public class FixesEsperadosTests
 
         var sql = contador.Sentencias.Single();
         sql.Should().Contain("SUM(");
+    }
+
+    // ====================================================================
+    // Parte 4 — Ningún cupón descuenta más de $15.00 por pedido
+    // ====================================================================
+
+    /// <summary>Siembra un catálogo mínimo y devuelve el servicio con su logger de prueba.</summary>
+    private static PedidoService ServicioConLimite(TiendaDbContext db, LoggerDePrueba logger,
+        decimal precio, decimal porcentaje, string codigo = "BIENVENIDA10", bool cuponVigente = true)
+    {
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Producto", Precio = precio, Stock = 1000, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = codigo, PorcentajeDescuento = porcentaje,
+            FechaExpiracionUtc = cuponVigente ? DateTime.UtcNow.AddDays(30) : DateTime.UtcNow.AddMinutes(-1),
+            Activo = true
+        });
+        db.SaveChanges();
+
+        return new PedidoService(db, new InventarioService(db), new PasarelaAprueba(), logger);
+    }
+
+    [Fact]
+    public void Parte4_Caso1_BajoElLimite_NoAplicaTopeNiRegistraEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 49.90m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 49.90 · descuento 4.99 · base 44.91 · IVA 5.84 · total 50.75
+        pedido.Subtotal.Should().Be(49.90m);
+        pedido.Descuento.Should().Be(4.99m);
+        pedido.Impuesto.Should().Be(5.84m);
+        pedido.Total.Should().Be(50.75m);
+        logger.Entradas.Where(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Parte4_Caso2_MonitorDe180_AplicaLimiteYRegistraUnUnicoEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 180m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 180.00 · descuento calculado 18.00 → aplicado 15.00 · base 165.00
+        // IVA 165*0.13 = 21.45 · total 186.45
+        pedido.Subtotal.Should().Be(180m);
+        pedido.Descuento.Should().Be(15m);
+        pedido.Impuesto.Should().Be(21.45m);
+        pedido.Total.Should().Be(186.45m);
+
+        var evento = logger.Entradas
+            .Where(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase))
+            .Should().ContainSingle().Subject;
+
+        evento.Estado.Should().Contain(new KeyValuePair<string, object>("PedidoId", pedido.Id));
+        evento.Estado.Should().Contain(new KeyValuePair<string, object>("DescuentoCalculado", 18m));
+        evento.Estado.Should().Contain(new KeyValuePair<string, object>("DescuentoAplicado", 15m));
+        evento.Estado.Should().Contain(new KeyValuePair<string, object>("LimiteDescuento", 15m));
+    }
+
+    [Fact]
+    public void Parte4_Caso3_DescuentoDe14_99_NoAplicaTopeNiRegistraEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 149.90m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(14.99m);
+        pedido.Impuesto.Should().Be(17.54m);
+        pedido.Total.Should().Be(152.45m);
+        logger.Entradas.Should().NotContain(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Parte4_Caso4_DescuentoExactoDe15_00_NoRegistraEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 150m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 150.00*0.10 = 15.00 exacto: el tope no se activa.
+        pedido.Descuento.Should().Be(15m);
+        pedido.Impuesto.Should().Be(17.55m);
+        pedido.Total.Should().Be(152.55m);
+        logger.Entradas.Should().NotContain(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Parte4_Caso5_DescuentoDe15_01_SeLimitaYRegistraUnUnicoEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 150.10m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 150.10*0.10 = 15.01 → 15.00 · base 135.10 · IVA 17.563 → 17.56 · total 152.66
+        pedido.Descuento.Should().Be(15m);
+        pedido.Impuesto.Should().Be(17.56m);
+        pedido.Total.Should().Be(152.66m);
+        logger.Entradas
+            .Where(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase))
+            .Should().ContainSingle();
+    }
+
+    [Fact]
+    public void Parte4_CuponDel100PorCiento_SeLimitaA15SobreElPedidoCompleto()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 500m, porcentaje: 100m, codigo: "GRATIS");
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "GRATIS",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        // 500.00 · calculado 500.00 → aplicado 15.00 · base 485.00 · IVA 63.05 · total 548.05
+        pedido.Descuento.Should().Be(15m);
+        pedido.Impuesto.Should().Be(63.05m);
+        pedido.Total.Should().Be(548.05m);
+    }
+
+    [Fact]
+    public void Parte4_VariosProductos_ElLimiteSeAplicaAlPedidoYNoPorLinea()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Monitor", Precio = 180m, Stock = 10, Activo = true });
+        db.Productos.Add(new Producto { Id = 2, Nombre = "Cable", Precio = 20m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+        });
+        db.SaveChanges();
+
+        var servicio = new PedidoService(db, new InventarioService(db), new PasarelaAprueba(), logger);
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas =
+            {
+                new LineaPedidoDto { ProductoId = 1, Cantidad = 1 },
+                new LineaPedidoDto { ProductoId = 2, Cantidad = 1 }
+            }
+        });
+
+        // Subtotal 200 · 10 % = 20 → tope 15 sobre el pedido (por línea habrían sido 15 + 2).
+        pedido.Subtotal.Should().Be(200m);
+        pedido.Descuento.Should().Be(15m);
+        pedido.Impuesto.Should().Be(24.05m);
+        pedido.Total.Should().Be(209.05m);
+        logger.Entradas
+            .Where(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase))
+            .Should().ContainSingle();
+    }
+
+    [Fact]
+    public void Parte4_CuponVencido_NoDescuentaNiActivaElTope()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 500m, porcentaje: 100m,
+            codigo: "VENCIDO", cuponVigente: false);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "VENCIDO",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        pedido.Descuento.Should().Be(0m);
+        pedido.Impuesto.Should().Be(65m);
+        pedido.Total.Should().Be(565m);
+        logger.Entradas.Should().NotContain(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Parte4_CuponInexistenteY_PedidoSinCupon_NoDescuentanNiRegistranEvento()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 180m, porcentaje: 10m);
+
+        var conInexistente = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "NO-EXISTE",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+        var sinCupon = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        conInexistente.Descuento.Should().Be(0m);
+        sinCupon.Descuento.Should().Be(0m);
+        sinCupon.Impuesto.Should().Be(23.40m);
+        sinCupon.Total.Should().Be(203.40m);
+        logger.Entradas.Should().NotContain(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Parte4_ImporteCobradoYTotalPersistido_UsanElDescuentoLimitado()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+        db.Productos.Add(new Producto { Id = 1, Nombre = "Monitor", Precio = 180m, Stock = 10, Activo = true });
+        db.Cupones.Add(new Cupon
+        {
+            Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+            FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+        });
+        db.SaveChanges();
+
+        var pasarela = new PasarelaQueRegistra();
+        var pedido = new PedidoService(db, new InventarioService(db), pasarela, logger)
+            .CrearPedido(new CrearPedidoDto
+            {
+                ClienteId = 1,
+                CodigoCupon = "BIENVENIDA10",
+                Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+            });
+
+        // El cálculo envía 186.45, no los 189.45 que saldrían sin el tope.
+        pasarela.Montos.Should().ContainSingle().Which.Should().Be(186.45m);
+        pedido.Total.Should().Be(186.45m);
+        (pedido.Subtotal - pedido.Descuento + pedido.Impuesto).Should().Be(pedido.Total);
+    }
+
+    [Fact]
+    public void Parte4_DescuentoLimitado_SePersisteYSeLeeDesdeUnContextoIndependiente()
+    {
+        var archivo = Path.Combine(Path.GetTempPath(), $"mv-parte4-{Guid.NewGuid()}.db");
+        var connectionString = $"Data Source={archivo}";
+
+        try
+        {
+            using (var db = new TiendaDbContext(
+                       new DbContextOptionsBuilder<TiendaDbContext>().UseSqlite(connectionString).Options))
+            {
+                db.Database.EnsureCreated();
+                db.Clientes.Add(new Cliente { Id = 1, Nombre = "Ana", Email = "ana@example.com" });
+                db.Productos.Add(new Producto { Id = 1, Nombre = "Monitor", Precio = 180m, Stock = 10, Activo = true });
+                db.Cupones.Add(new Cupon
+                {
+                    Id = 1, Codigo = "BIENVENIDA10", PorcentajeDescuento = 10m,
+                    FechaExpiracionUtc = DateTime.UtcNow.AddDays(30), Activo = true
+                });
+                db.SaveChanges();
+
+                new PedidoService(db, new InventarioService(db), new PasarelaAprueba(), new LoggerDePrueba())
+                    .CrearPedido(new CrearPedidoDto
+                    {
+                        ClienteId = 1,
+                        CodigoCupon = "BIENVENIDA10",
+                        Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+                    });
+            }
+
+            using (var lector = new TiendaDbContext(
+                       new DbContextOptionsBuilder<TiendaDbContext>().UseSqlite(connectionString).Options))
+            {
+                var guardado = lector.Pedidos.AsNoTracking().Single();
+                guardado.Subtotal.Should().Be(180m);
+                guardado.Descuento.Should().Be(15m);
+                guardado.Impuesto.Should().Be(21.45m);
+                guardado.Total.Should().Be(186.45m);
+                guardado.Estado.Should().Be(EstadoPedido.Pagado);
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (File.Exists(archivo)) File.Delete(archivo);
+        }
+    }
+
+    [Fact]
+    public void Parte4_EventoDeLimite_EsUnicoYEstructuradoYNoLlevaDatosPersonales()
+    {
+        using var db = NuevaBdEnMemoria();
+        var logger = new LoggerDePrueba();
+        var servicio = ServicioConLimite(db, logger, precio: 180m, porcentaje: 10m);
+
+        var pedido = servicio.CrearPedido(new CrearPedidoDto
+        {
+            ClienteId = 1,
+            CodigoCupon = "BIENVENIDA10",
+            Lineas = { new LineaPedidoDto { ProductoId = 1, Cantidad = 1 } }
+        });
+
+        var entradas = logger.Entradas
+            .Where(e => e.Mensaje.Contains("descuento limitado", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        entradas.Should().ContainSingle();
+        var claves = entradas[0].Estado.Select(kv => kv.Key).ToList();
+        claves.Should().Contain(new[] { "PedidoId", "DescuentoCalculado", "DescuentoAplicado", "LimiteDescuento" });
+        claves.Should().NotContain(new[] { "ClienteId", "Email", "Correo", "Nombre" });
+        entradas[0].Mensaje.Should().NotContain("ana@example.com");
+        entradas[0].Estado.Should().Contain(new KeyValuePair<string, object>("PedidoId", pedido.Id));
+        entradas[0].Mensaje.Should().Be(
+            $"Descuento limitado en el pedido {pedido.Id}: calculado 18.00, aplicado 15.00, limite 15.00.");
+    }
+
+    /// <summary>Logger que guarda cada entrada con su estado estructurado (placeholders → valores).</summary>
+    private sealed class LoggerDePrueba : ILogger<PedidoService>
+    {
+        public sealed record Entrada(LogLevel Nivel, string Mensaje, IReadOnlyList<KeyValuePair<string, object>> Estado);
+
+        public List<Entrada> Entradas { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var propiedades = state as IReadOnlyList<KeyValuePair<string, object>>
+                               ?? (IReadOnlyList<KeyValuePair<string, object>>)Array.Empty<KeyValuePair<string, object>>();
+            Entradas.Add(new Entrada(logLevel, formatter(state, exception), propiedades));
+        }
     }
 
     private sealed class PasarelaAprueba : IPasarelaPagoService

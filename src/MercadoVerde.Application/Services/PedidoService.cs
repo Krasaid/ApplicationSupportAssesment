@@ -13,6 +13,22 @@ public class PedidoService
     private const decimal TasaImpuesto = 0.13m; // IVA 13%
     private const int DecimalesMoneda = 2;      // el dinero se persiste y se cobra al centavo
 
+    /// <summary>
+    /// Tope de descuento por pedido, independiente del porcentaje del cupón: la regla
+    /// comercial no permite regalar más de esto en una sola operación.
+    /// </summary>
+    private const decimal LimiteDescuentoPorPedido = 15.00m;
+
+    /// <summary>
+    /// Resultado del cálculo del cupón: lo que daba el porcentaje y lo que finalmente se
+    /// aplica tras el tope. Es un valor puro (sin efectos), para poder probar la regla sin
+    /// pasar por el registro del evento.
+    /// </summary>
+    private readonly record struct DescuentoCupon(decimal Calculado, decimal Aplicado)
+    {
+        public bool Limitado => Aplicado < Calculado;
+    }
+
     /// <summary>Cómo se concilia la respuesta de la pasarela con el pedido.</summary>
     private enum Conciliacion
     {
@@ -79,25 +95,27 @@ public class PedidoService
         }
 
         // 2) Aplicar cupón (si viene). Un código inexistente, inactivo o vencido deja el
-        //    pedido sin descuento; la vigencia se compara siempre contra UTC.
-        decimal descuento = 0m;
+        //    pedido sin descuento; la vigencia se compara siempre contra UTC. El tope de
+        //    $15.00 se calcula sobre el pedido completo, nunca por línea o producto.
+        var descuento = new DescuentoCupon(0m, 0m);
         if (!string.IsNullOrWhiteSpace(dto.CodigoCupon))
         {
             var codigo = dto.CodigoCupon.Trim();
             var cupon = _db.Cupones.FirstOrDefault(c => c.Codigo == codigo);
-            descuento = RedondearMoneda(CalcularDescuento(cupon, subtotal, DateTime.UtcNow));
+            descuento = CalcularDescuento(cupon, subtotal, DateTime.UtcNow);
         }
 
-        // 3) Base imponible = subtotal - descuento. El IVA grava lo que el cliente paga
-        //    por la mercadería, no el precio de lista: se calcula sobre la base. Cada
-        //    importe se redondea una sola vez al centavo para que subtotal - descuento +
-        //    impuesto = total exacto, y ese total es el mismo que se persiste y se cobra.
-        decimal baseImponible = subtotal - descuento;
+        // 3) Base imponible = subtotal - descuento aplicado (ya topado). El IVA grava lo
+        //    que el cliente paga por la mercadería, no el precio de lista: se calcula sobre
+        //    la base. Cada importe se redondea una sola vez al centavo para que subtotal -
+        //    descuento + impuesto = total exacto, y ese total es el mismo que se persiste,
+        //    el que suma el comprobante y el que se envía a la pasarela.
+        decimal baseImponible = subtotal - descuento.Aplicado;
         decimal impuesto = RedondearMoneda(baseImponible * TasaImpuesto);
         decimal total = baseImponible + impuesto;
 
         pedido.Subtotal = subtotal;
-        pedido.Descuento = descuento;
+        pedido.Descuento = descuento.Aplicado;
         pedido.Impuesto = impuesto;
         pedido.Total = total;
 
@@ -106,6 +124,16 @@ public class PedidoService
         //    transacción, y no se retiene ninguna transacción mientras se espera a la
         //    pasarela. Si otro cliente se llevó las unidades, aquí se corta sin cobrar.
         Reservar(pedido, productosPorId);
+
+        // 4b) Constancia de soporte: solo tiene sentido con el pedido ya identificado, por
+        //     eso se emite después de reservar y antes de cobrar. Una sola entrada, con
+        //     importes y sin ningún dato del cliente.
+        if (descuento.Limitado && pedido.Id > 0)
+        {
+            _logger.LogWarning(
+                "Descuento limitado en el pedido {PedidoId}: calculado {DescuentoCalculado:F2}, aplicado {DescuentoAplicado:F2}, limite {LimiteDescuento:F2}.",
+                pedido.Id, descuento.Calculado, descuento.Aplicado, LimiteDescuentoPorPedido);
+        }
 
         // 5) Cobrar. No hay reintento: un error de comunicación deja el resultado
         //    indeterminado y reintentar a ciegas podría cobrar dos veces.
@@ -287,12 +315,18 @@ public class PedidoService
 
     // Un cupón solo descuenta si existe, está activo y no alcanzó su fecha de expiración
     // (que está almacenada en UTC). Cualquier otro caso deja el descuento en cero.
-    private static decimal CalcularDescuento(Cupon? cupon, decimal subtotal, DateTime fechaUtc)
+    private static DescuentoCupon CalcularDescuento(Cupon? cupon, decimal subtotal, DateTime fechaUtc)
     {
         if (cupon is null || !cupon.Activo || cupon.FechaExpiracionUtc <= fechaUtc)
-            return 0m;
+            return new DescuentoCupon(0m, 0m);
 
-        return subtotal * (cupon.PorcentajeDescuento / 100m);
+        // El descuento porcentual se redondea al centavo con la convención del proyecto y
+        // solo después se compara con el tope: así el límite se evalúa sobre el importe
+        // real que se cobraría (15.004 se aplica como 15.00 y no dispara la constancia).
+        var calculado = RedondearMoneda(subtotal * (cupon.PorcentajeDescuento / 100m));
+        var aplicado = Math.Min(calculado, LimiteDescuentoPorPedido);
+
+        return new DescuentoCupon(calculado, aplicado);
     }
 
     // Convención monetaria del proyecto: decimal de 2 posiciones, redondeo AwayFromZero
