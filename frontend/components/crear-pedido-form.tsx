@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Loader2, Plus, Trash2 } from "lucide-react";
 
 import { crearPedido } from "@/lib/api";
@@ -41,11 +41,17 @@ export function CrearPedidoForm() {
     { productoId: 2, cantidad: 1, precioUnitario: 49.9 },
   ]);
   const [pedido, setPedido] = useState<Pedido | null>(null);
+  const [hidratado, setHidratado] = useState(false);
   const [enviando, setEnviando] = useState(false);
   const [errorEnvio, setErrorEnvio] = useState<string | null>(null);
   // Bloqueo síncrono: dos clics en el mismo tick comparten este ref aunque
   // React todavía no haya aplicado el estado `enviando`.
   const envioEnCurso = useRef(false);
+
+  // El HTML inicial debe impedir el envío nativo por clic o Enter.
+  useEffect(() => {
+    setHidratado(true);
+  }, []);
 
   function agregarLinea() {
     setLineas([...lineas, { productoId: 1, cantidad: 1, precioUnitario: 25.0 }]);
@@ -72,7 +78,7 @@ export function CrearPedidoForm() {
 
   async function manejarEnvio(evento: FormEvent<HTMLFormElement>) {
     evento.preventDefault();
-    if (envioEnCurso.current) {
+    if (!hidratado || envioEnCurso.current) {
       return;
     }
 
@@ -228,7 +234,7 @@ export function CrearPedidoForm() {
             <div className="space-y-3">
               <Button
                 type="submit"
-                disabled={enviando}
+                disabled={!hidratado || enviando}
                 aria-busy={enviando}
                 className="bg-emerald-700 text-white hover:bg-emerald-800 focus-visible:ring-emerald-700"
               >
